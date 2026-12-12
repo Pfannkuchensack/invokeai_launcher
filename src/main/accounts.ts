@@ -1,7 +1,7 @@
 import { execFile } from 'child_process';
 
 import { withResult, withResultAsync } from '@/lib/result';
-import { getInvokeEnv } from '@/main/invoke-env';
+import { getInvokeEnvAsync } from '@/main/invoke-env';
 import { getVenvScriptPath, pathExists } from '@/main/util';
 import type { AccountsResult, InvokeAccount } from '@/shared/types';
 
@@ -16,23 +16,36 @@ type CliFailure = Error & {
 
 const TIMEOUT_MESSAGE = 'Invoke did not respond in time.';
 
-const NOT_SUPPORTED_MESSAGE = 'This Invoke version cannot manage accounts. Update Invoke to use this.';
+const NOT_SUPPORTED_MESSAGE =
+  'This Invoke version cannot reset passwords from the launcher. Update Invoke to use this.';
+/** Option of `invoke-usermod` that reads the password from stdin. Its presence marks an Invoke version we can drive. */
+const PASSWORD_STDIN_FLAG = '--password-stdin';
 const CLI_TIMEOUT_MS = 30_000;
 /** Internal account that is not a real user; it must never be offered for a password reset. */
 const SYSTEM_ACCOUNT_ID = 'system';
 
 /**
- * Run one of the account CLI tools from the installation's venv. The CLI tools read the install root from
- * `INVOKEAI_ROOT`. UTF-8 is forced because they print emoji, which crash on Windows' cp1252 piped stdout.
- * Rejects with the exec error, which carries `code`, `stdout` and `stderr`.
+ * Run one of the account CLI tools from the installation's venv, with the same environment as the Invoke server (they
+ * must act on the same data). `PYTHONIOENCODING` makes the stdio pipes UTF-8: the tools print emoji, which crash on
+ * Windows' cp1252 piped stdout, and a password with umlauts arrives intact on stdin. `PYTHONUTF8` is deliberately not
+ * set, it would change how Invoke reads `invokeai.yaml`.
+ * `env` is computed once per operation by the caller (resolving the login-shell env is slow).
+ * `stdin`, if given, is written to the child's stdin, which is then closed.
+ * Rejects with the exec error, which carries `code`, `killed`, `stdout` and `stderr`.
  */
-const runCli = (installDir: string, script: string, args: string[]): Promise<CliOutput> =>
+const runCli = (
+  installDir: string,
+  env: Record<string, string>,
+  script: string,
+  args: string[],
+  stdin?: string
+): Promise<CliOutput> =>
   new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       getVenvScriptPath(installDir, script),
       args,
       {
-        env: { ...getInvokeEnv(installDir), PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+        env: { ...env, PYTHONIOENCODING: 'utf-8' },
         encoding: 'utf8',
         timeout: CLI_TIMEOUT_MS,
         windowsHide: true,
@@ -45,9 +58,37 @@ const runCli = (installDir: string, script: string, args: string[]): Promise<Cli
         }
       }
     );
+    if (stdin !== undefined) {
+      // A child that exits before reading its stdin makes the write fail with EPIPE. The exit status and output are
+      // what we report, so the stream error is swallowed (it must not become an unhandled error event).
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(stdin, 'utf8');
+    }
   });
 
 const hasScript = (installDir: string, script: string) => pathExists(getVenvScriptPath(installDir, script));
+
+/**
+ * Checks that this install's Invoke can be driven by the launcher: `invoke-userlist` exists and `invoke-usermod` can
+ * read the password from stdin. Older versions (e.g. 6.14.x) lack it, and their account tools also ignore `db_dir` in
+ * `invokeai.yaml`, so they could edit a stale default database.
+ * Returns `null` when supported. A `--help` that fails to run is an error, not "unsupported": updating would not help.
+ */
+const checkSupported = async (
+  installDir: string,
+  env: Record<string, string>
+): Promise<AccountsResult<never> | null> => {
+  if (!(await hasScript(installDir, 'invoke-userlist')) || !(await hasScript(installDir, 'invoke-usermod'))) {
+    return notSupported();
+  }
+  const help = await withResultAsync(() => runCli(installDir, env, 'invoke-usermod', ['--help']));
+  if (help.isErr()) {
+    const failure = help.error as CliFailure;
+    console.error(`[accounts] invoke-usermod --help failed: ${failure.message}`);
+    return fail(failure.killed ? TIMEOUT_MESSAGE : "Could not run Invoke's account tools.");
+  }
+  return `${help.value.stdout}\n${help.value.stderr}`.includes(PASSWORD_STDIN_FLAG) ? null : notSupported();
+};
 
 const lastLine = (text: string | undefined) => text?.trim().split(/\r?\n/).pop()?.trim() || undefined;
 
@@ -78,11 +119,7 @@ const getUserlistErrorMessage = (error: CliFailure): string => {
       return parsed.error;
     }
   } catch {
-    // Older Invoke builds the JSON with an f-string, so e.g. Windows paths leave it invalid. Take the message as is.
-    const match = stderrLine.match(/^\{"error": "(.*)"\}$/);
-    if (match?.[1]) {
-      return match[1];
-    }
+    // Not the JSON error object - show the raw line.
   }
   return stderrLine;
 };
@@ -108,10 +145,12 @@ const parseAccounts = (stdout: string): InvokeAccount[] => {
  * List the accounts of the given installation, without the internal system account.
  */
 export const listAccounts = async (installDir: string): Promise<AccountsResult<InvokeAccount[]>> => {
-  if (!(await hasScript(installDir, 'invoke-userlist'))) {
-    return notSupported();
+  const env = await getInvokeEnvAsync(installDir);
+  const unsupported = await checkSupported(installDir, env);
+  if (unsupported) {
+    return unsupported;
   }
-  const result = await withResultAsync(() => runCli(installDir, 'invoke-userlist', ['--json']));
+  const result = await withResultAsync(() => runCli(installDir, env, 'invoke-userlist', ['--json']));
   if (result.isErr()) {
     const message = getUserlistErrorMessage(result.error as CliFailure);
     console.error(`[accounts] invoke-userlist failed: ${message}`);
@@ -126,22 +165,29 @@ export const listAccounts = async (installDir: string): Promise<AccountsResult<I
 };
 
 /**
- * Set a new password for the account with the given email. Password strength is validated by Invoke itself.
+ * Set a new password for the account with the given email, which need not be one that `listAccounts` returned (the
+ * list is capped). Password strength is validated by Invoke itself.
  *
- * The password is passed on the command line as one `--password=<pw>` argument (the email as `--email=<email>`); the `=` form keeps argparse
- * from reading a value that starts with `-` as an option. It is never logged.
+ * The password goes to the child's stdin, never into argv (visible to other processes); the email is passed as
+ * `--email=<email>` so a value starting with `-` is not read as an option. The password is never logged.
  */
 export const setAccountPassword = async (
   installDir: string,
   email: string,
   password: string
 ): Promise<AccountsResult<null>> => {
-  if (!(await hasScript(installDir, 'invoke-usermod'))) {
-    return notSupported();
+  // Python's universal newlines would end the line early, and a shorter password than typed would be saved.
+  if (/[\r\n]/.test(password)) {
+    return fail('The password cannot contain line breaks.');
   }
-  console.info(`[accounts] invoke-usermod --email=${email} --password=<redacted>`);
+  const env = await getInvokeEnvAsync(installDir);
+  const unsupported = await checkSupported(installDir, env);
+  if (unsupported) {
+    return unsupported;
+  }
+  console.info(`[accounts] invoke-usermod --email=${email} ${PASSWORD_STDIN_FLAG}`);
   const result = await withResultAsync(() =>
-    runCli(installDir, 'invoke-usermod', [`--email=${email}`, `--password=${password}`])
+    runCli(installDir, env, 'invoke-usermod', [`--email=${email}`, PASSWORD_STDIN_FLAG], `${password}\n`)
   );
   if (result.isErr()) {
     const failure = result.error as CliFailure;

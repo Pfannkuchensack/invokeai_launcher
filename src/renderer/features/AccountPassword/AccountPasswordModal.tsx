@@ -4,6 +4,7 @@ import {
   Flex,
   FormControl,
   FormErrorMessage,
+  FormHelperText,
   FormLabel,
   IconButton,
   Input,
@@ -16,14 +17,20 @@ import {
   ModalFooter,
   ModalHeader,
   ModalOverlay,
-  Select,
   Spinner,
   Text,
 } from '@invoke-ai/ui-library';
 import type { ChangeEvent, FormEvent } from 'react';
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useReducer, useRef } from 'react';
 import { PiEyeBold, PiEyeSlashBold } from 'react-icons/pi';
 
+import {
+  canSubmit,
+  findListedAccount,
+  GENERIC_ERROR_RESULT,
+  initialState,
+  reducer,
+} from '@/renderer/features/AccountPassword/state';
 import { emitter } from '@/renderer/services/ipc';
 import type { InvokeAccount } from '@/shared/types';
 
@@ -33,175 +40,132 @@ type Props = {
   installDir: string;
 };
 
-type LoadState =
-  | { type: 'loading' }
-  | { type: 'loaded'; accounts: InvokeAccount[] }
-  | { type: 'not-supported'; message: string }
-  | { type: 'error'; message: string };
-
-const GENERIC_ERROR = 'Something went wrong. Please try again.';
-
 const accountLabel = (account: InvokeAccount) =>
-  `${account.email}${account.is_admin ? ' (admin)' : ''}${account.is_active ? '' : ' (inactive)'}`;
+  `${account.is_admin ? 'admin' : 'user'}${account.is_active ? '' : ', inactive'}`;
+
+const DATALIST_ID = 'account-password-emails';
 
 export const AccountPasswordModal = memo(({ isOpen, onClose, installDir }: Props) => {
-  const [loadState, setLoadState] = useState<LoadState>({ type: 'loading' });
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [confirm, setConfirm] = useState('');
-  const [isSaving, setIsSaving] = useState(false);
-  const [isPasswordVisible, setIsPasswordVisible] = useState(false);
-  const selectRef = useRef<HTMLSelectElement>(null);
+  const [state, dispatch] = useReducer(reducer, initialState);
+  // Tags each open, so a result of a request from an earlier open is recognized and ignored by the reducer.
+  const openCountRef = useRef(0);
+  const emailRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
-
-  const reset = useCallback(() => {
-    setEmail('');
-    setPassword('');
-    setConfirm('');
-    setIsPasswordVisible(false);
-    setFeedback(null);
-  }, []);
-
-  const togglePasswordVisible = useCallback(() => setIsPasswordVisible((v) => !v), []);
 
   useEffect(() => {
     if (!isOpen) {
       return;
     }
-    let cancelled = false;
-    reset();
-    setLoadState({ type: 'loading' });
+    const session = ++openCountRef.current;
+    dispatch({ type: 'open', session });
     emitter
       .invoke('accounts:list', installDir)
-      .then((result) => {
-        if (cancelled) {
-          return;
-        }
-        if (result.ok) {
-          setLoadState({ type: 'loaded', accounts: result.value });
-          if (result.value.length === 1) {
-            setEmail(result.value[0]!.email);
-          }
-        } else if (result.reason === 'not-supported') {
-          setLoadState({ type: 'not-supported', message: result.message });
-        } else {
-          setLoadState({ type: 'error', message: result.message });
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setLoadState({ type: 'error', message: GENERIC_ERROR });
-        }
-      });
+      .catch(() => GENERIC_ERROR_RESULT)
+      .then((result) => dispatch({ type: 'list-done', session, result }));
     return () => {
-      cancelled = true;
+      dispatch({ type: 'close' });
     };
-  }, [isOpen, installDir, reset]);
+  }, [isOpen, installDir]);
 
-  const handleClose = useCallback(() => {
-    reset();
-    onClose();
-  }, [reset, onClose]);
+  const { load, email, password, confirm, isPasswordVisible, isSaving, feedback } = state;
+  const isLoaded = load.type === 'loaded';
 
-  const onChangeEmail = useCallback((e: ChangeEvent<HTMLSelectElement>) => {
-    setEmail(e.target.value);
-    setFeedback(null);
-  }, []);
-  const onChangePassword = useCallback((e: ChangeEvent<HTMLInputElement>) => {
-    setPassword(e.target.value);
-    setFeedback(null);
-  }, []);
-  const onChangeConfirm = useCallback((e: ChangeEvent<HTMLInputElement>) => {
-    setConfirm(e.target.value);
-    setFeedback(null);
-  }, []);
+  const onChangeEmail = useCallback(
+    (e: ChangeEvent<HTMLInputElement>) => dispatch({ type: 'edit', field: 'email', value: e.target.value }),
+    []
+  );
+  const onChangePassword = useCallback(
+    (e: ChangeEvent<HTMLInputElement>) => dispatch({ type: 'edit', field: 'password', value: e.target.value }),
+    []
+  );
+  const onChangeConfirm = useCallback(
+    (e: ChangeEvent<HTMLInputElement>) => dispatch({ type: 'edit', field: 'confirm', value: e.target.value }),
+    []
+  );
+  const togglePasswordVisible = useCallback(() => dispatch({ type: 'toggle-visible' }), []);
 
   const mismatch = confirm.length > 0 && password !== confirm;
-  const canSubmit = email !== '' && password !== '' && password === confirm && !isSaving;
+  const submittable = canSubmit(state);
 
   const submit = useCallback(async () => {
-    setIsSaving(true);
-    setFeedback(null);
-    try {
-      const result = await emitter.invoke('accounts:set-password', installDir, email, password);
-      if (result.ok) {
-        setPassword('');
-        setConfirm('');
-        setFeedback({ type: 'success', message: 'Password updated. Use it the next time you sign in.' });
-      } else {
-        setFeedback({ type: 'error', message: result.message });
-      }
-    } catch {
-      setFeedback({ type: 'error', message: GENERIC_ERROR });
-    } finally {
-      setIsSaving(false);
-    }
-  }, [installDir, email, password]);
+    const session = state.session;
+    dispatch({ type: 'save-start', session });
+    const result = await emitter
+      .invoke('accounts:set-password', installDir, email.trim(), password)
+      .catch(() => GENERIC_ERROR_RESULT);
+    dispatch({ type: 'save-done', session, result });
+  }, [installDir, email, password, state.session]);
 
   const onSubmit = useCallback(
     (e: FormEvent) => {
       e.preventDefault();
-      if (canSubmit) {
+      if (submittable) {
         submit();
       }
     },
-    [canSubmit, submit]
+    [submittable, submit]
   );
 
-  const selectedAccount = loadState.type === 'loaded' ? loadState.accounts.find((a) => a.email === email) : undefined;
+  const listedAccount = findListedAccount(state);
+  const accounts = load.type === 'loaded' ? load.accounts : [];
 
-  // The content only exists after loading, so initialFocusRef cannot be used: focus once the accounts are shown.
-  const loaded = loadState.type === 'loaded' && loadState.accounts.length > 0;
+  // The form only exists after loading, so initialFocusRef cannot be used: focus once it is shown.
   useEffect(() => {
-    if (loaded) {
-      (email ? passwordRef : selectRef).current?.focus();
+    if (isLoaded) {
+      (emailRef.current?.value ? passwordRef : emailRef).current?.focus();
     }
-    // Only on first display of the form; later changes of `email` must not steal focus.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded]);
+  }, [isLoaded]);
 
   return (
-    <Modal isOpen={isOpen} onClose={handleClose} isCentered>
+    <Modal isOpen={isOpen} onClose={onClose} isCentered closeOnOverlayClick={!isSaving} closeOnEsc={!isSaving}>
       <ModalOverlay bg="transparent" backdropFilter="auto" backdropBlur="32px">
         <Box position="absolute" inset={0} bg="base.900" opacity={0.7} />
       </ModalOverlay>
       <ModalContent as="form" onSubmit={onSubmit}>
         <ModalHeader>Reset password</ModalHeader>
-        <ModalCloseButton />
+        <ModalCloseButton isDisabled={isSaving} />
         <ModalBody as={Flex} flexDir="column" gap={4} w="full" minH={32} overflowY="auto">
-          {loadState.type === 'loading' && (
+          {load.type === 'loading' && (
             <Flex flex={1} alignItems="center" justifyContent="center">
               <Spinner />
             </Flex>
           )}
-          {loadState.type === 'not-supported' && <Text>{loadState.message}</Text>}
-          {loadState.type === 'error' && <Text color="error.300">{loadState.message}</Text>}
-          {loadState.type === 'loaded' && loadState.accounts.length === 0 && (
-            <Text>
-              No accounts found. Accounts exist only in multiuser mode; Invoke asks for the administrator account on its
-              first launch in that mode.
-            </Text>
-          )}
-          {loadState.type === 'loaded' && loadState.accounts.length > 0 && (
+          {load.type === 'not-supported' && <Text>{load.message}</Text>}
+          {load.type === 'error' && <Text color="error.300">{load.message}</Text>}
+          {load.type === 'loaded' && (
             <>
-              <FormControl flexDir="column" alignItems="stretch" gap={1}>
-                <FormLabel>Account</FormLabel>
-                <Select ref={selectRef} placeholder="Select an account" value={email} onChange={onChangeEmail}>
-                  {loadState.accounts.map((account) => (
-                    <option key={account.id} value={account.email}>
-                      {accountLabel(account)}
-                    </option>
-                  ))}
-                </Select>
-              </FormControl>
-              {selectedAccount && !selectedAccount.is_active && (
-                <Text fontSize="sm">
-                  This account is deactivated. An administrator must turn Active back on under Users before it can sign
-                  in.
+              {accounts.length === 0 && (
+                <Text>
+                  No accounts found. Accounts exist only in multiuser mode; Invoke asks for the administrator account on
+                  its first launch in that mode.
                 </Text>
               )}
-              <FormControl flexDir="column" alignItems="stretch" gap={1}>
+              <FormControl isDisabled={isSaving} flexDir="column" alignItems="stretch" gap={1}>
+                <FormLabel>Account email</FormLabel>
+                <Input
+                  ref={emailRef}
+                  type="text"
+                  inputMode="email"
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  list={DATALIST_ID}
+                  autoComplete="off"
+                  value={email}
+                  onChange={onChangeEmail}
+                />
+                <datalist id={DATALIST_ID}>
+                  {accounts.map((account) => (
+                    <option key={account.id} value={account.email} label={accountLabel(account)} />
+                  ))}
+                </datalist>
+                {listedAccount && !listedAccount.is_active && (
+                  <FormHelperText>
+                    This account is deactivated. An administrator must turn Active back on under Users before it can
+                    sign in.
+                  </FormHelperText>
+                )}
+              </FormControl>
+              <FormControl isDisabled={isSaving} flexDir="column" alignItems="stretch" gap={1}>
                 <FormLabel>New password</FormLabel>
                 <InputGroup>
                   <Input
@@ -220,12 +184,13 @@ export const AccountPasswordModal = memo(({ isOpen, onClose, installDir }: Props
                       icon={isPasswordVisible ? <PiEyeSlashBold /> : <PiEyeBold />}
                       variant="link"
                       size="sm"
+                      isDisabled={isSaving}
                       onClick={togglePasswordVisible}
                     />
                   </InputRightElement>
                 </InputGroup>
               </FormControl>
-              <FormControl isInvalid={mismatch} flexDir="column" alignItems="stretch" gap={1}>
+              <FormControl isDisabled={isSaving} isInvalid={mismatch} flexDir="column" alignItems="stretch" gap={1}>
                 <FormLabel>Confirm password</FormLabel>
                 <Input
                   type={isPasswordVisible ? 'text' : 'password'}
@@ -247,11 +212,11 @@ export const AccountPasswordModal = memo(({ isOpen, onClose, installDir }: Props
           )}
         </ModalBody>
         <ModalFooter gap={2}>
-          <Button variant="ghost" onClick={handleClose}>
+          <Button variant="ghost" onClick={onClose} isDisabled={isSaving}>
             Close
           </Button>
-          {loadState.type === 'loaded' && loadState.accounts.length > 0 && (
-            <Button type="submit" colorScheme="invokeYellow" isDisabled={!canSubmit} isLoading={isSaving}>
+          {isLoaded && (
+            <Button type="submit" colorScheme="invokeYellow" isDisabled={!submittable} isLoading={isSaving}>
               Set password
             </Button>
           )}

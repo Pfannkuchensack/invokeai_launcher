@@ -5,36 +5,62 @@ import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ execFile: vi.fn(), shellEnv: vi.fn() }));
+const mocks = vi.hoisted(() => ({ execFile: vi.fn(), shellEnv: vi.fn(), shellEnvAsync: vi.fn() }));
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof ChildProcess>();
   return { ...actual, default: { ...actual, execFile: mocks.execFile }, execFile: mocks.execFile };
 });
 vi.mock('electron', () => ({ app: {}, screen: {} }));
-vi.mock('shell-env', () => ({ shellEnvSync: mocks.shellEnv }));
+vi.mock('shell-env', () => ({ shellEnvSync: mocks.shellEnv, shellEnv: mocks.shellEnvAsync }));
 
 import { listAccounts, setAccountPassword } from '@/main/accounts';
+import { getInvokeEnv } from '@/main/invoke-env';
 import { getVenvScriptPath } from '@/main/util';
 
 type ExecCallback = (error: Error | null, stdout: string, stderr: string) => void;
 type ExecOptions = { env: Record<string, string> };
+type Outcome = { stdout?: string; stderr?: string; error?: object };
 
-/** Make the next execFile call succeed with `stdout`. */
-const succeedWith = (stdout: string) =>
-  mocks.execFile.mockImplementationOnce((_f: string, _a: string[], _o: ExecOptions, cb: ExecCallback) =>
-    cb(null, stdout, '')
-  );
-/** Make the next execFile call exit non-zero. */
-const exitWith = (stdout: string, stderr: string, extra: object = {}) =>
-  mocks.execFile.mockImplementationOnce((_f: string, _a: string[], _o: ExecOptions, cb: ExecCallback) =>
-    cb(Object.assign(new Error('Command failed: leaks --password=secret'), { code: 1, ...extra }), stdout, stderr)
-  );
+const HELP_WITH_STDIN = 'usage: invoke-usermod [-h] --email EMAIL [--password-stdin]';
+const HELP_WITHOUT_STDIN = 'usage: invoke-usermod [-h] --email EMAIL [--password PASSWORD]';
 
-const lastCall = () => {
-  const [file, args, options] = mocks.execFile.mock.calls.at(-1) as [string, string[], ExecOptions];
-  return { file, args, options };
+/** What the fake CLIs answer. `--help` of invoke-usermod defaults to a version that supports `--password-stdin`. */
+const cli = {
+  help: { stdout: HELP_WITH_STDIN } as Outcome,
+  list: { stdout: '[]' } as Outcome,
+  usermod: { stdout: '' } as Outcome,
 };
+/** What was written to the stdin of each spawned child, in call order. */
+let stdinWrites: Array<string | undefined>;
+
+const respond = (outcome: Outcome, cb: ExecCallback) => {
+  const { stdout = '', stderr = '', error } = outcome;
+  cb(
+    error ? Object.assign(new Error('Command failed: leaks --password=secret'), { code: 1, ...error }) : null,
+    stdout,
+    stderr
+  );
+};
+
+const installFakeExecFile = () => {
+  stdinWrites = [];
+  mocks.execFile.mockImplementation((file: string, args: string[], _o: ExecOptions, cb: ExecCallback) => {
+    const outcome = file.includes('invoke-userlist') ? cli.list : args.includes('--help') ? cli.help : cli.usermod;
+    const index = stdinWrites.push(undefined) - 1;
+    respond(outcome, cb);
+    return { stdin: { on: vi.fn(), end: (data: string) => (stdinWrites[index] = data) } };
+  });
+};
+
+const calls = () =>
+  mocks.execFile.mock.calls.map(([file, args, options]) => ({ file, args, options })) as Array<{
+    file: string;
+    args: string[];
+    options: ExecOptions;
+  }>;
+const usermodCalls = () => calls().filter((c) => c.file.includes('invoke-usermod') && !c.args.includes('--help'));
+const userlistCalls = () => calls().filter((c) => c.file.includes('invoke-userlist'));
 
 describe('accounts', () => {
   let installDir: string;
@@ -44,10 +70,20 @@ describe('accounts', () => {
     await fs.mkdir(path.dirname(scriptPath), { recursive: true });
     await fs.writeFile(scriptPath, '');
   };
+  const installBoth = async () => {
+    await installScript('invoke-userlist');
+    await installScript('invoke-usermod');
+  };
 
   beforeEach(async () => {
     installDir = await fs.mkdtemp(path.join(os.tmpdir(), 'accounts-test-'));
     mocks.shellEnv.mockReturnValue({});
+    mocks.shellEnvAsync.mockResolvedValue({});
+    cli.help = { stdout: HELP_WITH_STDIN };
+    cli.list = { stdout: '[]' };
+    cli.usermod = { stdout: '' };
+    installFakeExecFile();
+    await installBoth();
   });
 
   afterEach(async () => {
@@ -56,38 +92,96 @@ describe('accounts', () => {
     await fs.rm(installDir, { recursive: true, force: true });
   });
 
-  describe('environment', () => {
-    it('runs from the venv with the server environment plus UTF-8 forced', async () => {
-      await installScript('invoke-userlist');
-      mocks.shellEnv.mockReturnValue({ INVOKEAI_DB_DIR: '/from/login/shell' });
-      succeedWith('[]');
+  describe('compatibility gate', () => {
+    it.each([
+      ['list', () => listAccounts(installDir)],
+      ['set password', () => setAccountPassword(installDir, 'a@example.com', 'Passw0rd1')],
+    ])('%s: --help without --password-stdin is not supported and neither lists nor writes', async (_n, run) => {
+      cli.help = { stdout: HELP_WITHOUT_STDIN };
+      expect(await run()).toMatchObject({ ok: false, reason: 'not-supported' });
+      expect(userlistCalls()).toHaveLength(0);
+      expect(usermodCalls()).toHaveLength(0);
+    });
+
+    it('reports a failing --help as an error, not as unsupported, and neither lists nor writes', async () => {
+      cli.help = { error: { code: 2 }, stderr: 'boom' };
+      expect(await listAccounts(installDir)).toMatchObject({ ok: false, reason: 'error' });
+      expect(await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1')).toMatchObject({
+        ok: false,
+        reason: 'error',
+      });
+      expect(userlistCalls()).toHaveLength(0);
+      expect(usermodCalls()).toHaveLength(0);
+    });
+
+    it('reports a timed out --help as a timeout', async () => {
+      cli.help = { error: { killed: true, signal: 'SIGTERM' } };
+      expect(await listAccounts(installDir)).toEqual({
+        ok: false,
+        reason: 'error',
+        message: 'Invoke did not respond in time.',
+      });
+    });
+
+    it('resolves the login-shell environment once per operation, asynchronously', async () => {
+      await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1');
+      expect(mocks.shellEnvAsync).toHaveBeenCalledTimes(1);
+      expect(mocks.shellEnv).not.toHaveBeenCalled();
+      expect(calls()).toHaveLength(2);
+    });
+
+    it.each(['invoke-userlist', 'invoke-usermod'])('is not supported when %s is missing', async (name) => {
+      await fs.rm(getVenvScriptPath(installDir, name));
+      expect(await listAccounts(installDir)).toMatchObject({ ok: false, reason: 'not-supported' });
+      expect(await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1')).toMatchObject({
+        reason: 'not-supported',
+      });
+      expect(userlistCalls()).toHaveLength(0);
+      expect(usermodCalls()).toHaveLength(0);
+    });
+
+    it('checks the help of the same invoke-usermod it would write with', async () => {
       await listAccounts(installDir);
-      const { file, options } = lastCall();
-      expect(file).toBe(getVenvScriptPath(installDir, 'invoke-userlist'));
-      expect(options.env.INVOKEAI_ROOT).toBe(installDir);
-      expect(options.env.INVOKEAI_DB_DIR).toBe('/from/login/shell');
-      expect(options.env.PYTHONUTF8).toBe('1');
-      expect(options.env.PYTHONIOENCODING).toBe('utf-8');
+      expect(calls()[0]).toMatchObject({ file: getVenvScriptPath(installDir, 'invoke-usermod'), args: ['--help'] });
+    });
+  });
+
+  describe('environment', () => {
+    it('is the server environment plus PYTHONIOENCODING only', async () => {
+      const saved = process.env.PYTHONUTF8;
+      delete process.env.PYTHONUTF8;
+      try {
+        mocks.shellEnv.mockReturnValue({ INVOKEAI_DB_DIR: '/from/login/shell' });
+        mocks.shellEnvAsync.mockResolvedValue({ INVOKEAI_DB_DIR: '/from/login/shell' });
+        await listAccounts(installDir);
+        const { file, options } = userlistCalls()[0]!;
+        expect(file).toBe(getVenvScriptPath(installDir, 'invoke-userlist'));
+        expect(options.env).toEqual({ ...getInvokeEnv(installDir), PYTHONIOENCODING: 'utf-8' });
+        expect(options.env.INVOKEAI_ROOT).toBe(installDir);
+        expect(options.env.INVOKEAI_DB_DIR).toBe('/from/login/shell');
+        expect(options.env.PYTHONUTF8).toBeUndefined();
+      } finally {
+        if (saved !== undefined) {
+          process.env.PYTHONUTF8 = saved;
+        }
+      }
     });
   });
 
   describe('listAccounts', () => {
     it('requests JSON output', async () => {
-      await installScript('invoke-userlist');
-      succeedWith('[]');
       await listAccounts(installDir);
-      expect(lastCall().args).toEqual(['--json']);
+      expect(userlistCalls()[0]!.args).toEqual(['--json']);
     });
 
     it('maps the accounts and drops the internal system account', async () => {
-      await installScript('invoke-userlist');
-      succeedWith(
-        JSON.stringify([
+      cli.list = {
+        stdout: JSON.stringify([
           { id: 'system', email: 'system@system.invokeai', name: 'System', is_admin: false, is_active: true },
           { id: 'u1', email: 'a@example.com', name: 'Alice', is_admin: true, is_active: true },
           { id: 'u2', email: 'b@example.com', name: null, is_admin: false, is_active: false },
-        ])
-      );
+        ]),
+      };
       expect(await listAccounts(installDir)).toEqual({
         ok: true,
         value: [
@@ -98,69 +192,72 @@ describe('accounts', () => {
     });
 
     it('returns an error for invalid JSON', async () => {
-      await installScript('invoke-userlist');
-      succeedWith('not json');
+      cli.list = { stdout: 'not json' };
       expect(await listAccounts(installDir)).toMatchObject({ ok: false, reason: 'error' });
     });
 
     it('returns the CLI error message on a non-zero exit', async () => {
-      await installScript('invoke-userlist');
-      exitWith('', '{"error": "database is locked"}\n');
+      cli.list = { error: {}, stderr: '{"error": "database is locked"}\n' };
       expect(await listAccounts(installDir)).toEqual({ ok: false, reason: 'error', message: 'database is locked' });
     });
 
-    it('extracts the message from error JSON that is invalid because of unescaped backslashes', async () => {
-      await installScript('invoke-userlist');
-      exitWith('', '{"error": "There is no database at D:\\Invoke\\databases\\invokeai.db: is this the root?"}\n');
-      expect(await listAccounts(installDir)).toEqual({
-        ok: false,
-        reason: 'error',
-        message: 'There is no database at D:\\Invoke\\databases\\invokeai.db: is this the root?',
-      });
-    });
-
     it('reports a timeout when the process was killed', async () => {
-      await installScript('invoke-userlist');
-      exitWith('', 'some log line', { killed: true, signal: 'SIGTERM' });
+      cli.list = { error: { killed: true, signal: 'SIGTERM' }, stderr: 'some log line' };
       expect(await listAccounts(installDir)).toEqual({
         ok: false,
         reason: 'error',
         message: 'Invoke did not respond in time.',
       });
     });
-
-    it('reports not-supported when the script is missing', async () => {
-      expect(await listAccounts(installDir)).toMatchObject({ ok: false, reason: 'not-supported' });
-      expect(mocks.execFile).not.toHaveBeenCalled();
-    });
   });
 
   describe('setAccountPassword', () => {
-    it.each(['Passw0rd', '-Passw0rd', 'pass word "q" \'s\' $x', ''])(
-      'passes password %j as one --password= argument',
+    it.each(['Passw0rd', '-Passw0rd', 'pass word "q" \'s\' $x', 'Pässwörd1ß', ''])(
+      'writes password %j to stdin as exactly one line and keeps it out of argv',
       async (password) => {
-        await installScript('invoke-usermod');
-        succeedWith('');
         expect(await setAccountPassword(installDir, 'a@example.com', password)).toEqual({ ok: true, value: null });
-        const { file, args } = lastCall();
-        expect(file).toBe(getVenvScriptPath(installDir, 'invoke-usermod'));
-        expect(args).toEqual(['--email=a@example.com', `--password=${password}`]);
+        const [call] = usermodCalls();
+        expect(call!.file).toBe(getVenvScriptPath(installDir, 'invoke-usermod'));
+        expect(call!.args).toEqual(['--email=a@example.com', '--password-stdin']);
+        expect(call!.args.join('\n')).not.toContain(password || '\u0000');
+        // stdinWrites is indexed by spawn order; spawn 0 is the --help check.
+        expect(stdinWrites).toEqual([undefined, `${password}\n`]);
+        expect(call!.options.env.PYTHONIOENCODING).toBe('utf-8');
+      }
+    );
+
+    it.each(['Passw0rd1\nextra', 'Passw0rd1\r', '\nPassw0rd1'])(
+      'refuses password %j with line breaks without spawning anything',
+      async (password) => {
+        expect(await setAccountPassword(installDir, 'a@example.com', password)).toEqual({
+          ok: false,
+          reason: 'error',
+          message: 'The password cannot contain line breaks.',
+        });
+        expect(mocks.execFile).not.toHaveBeenCalled();
       }
     );
 
     it('passes an email starting with a dash as part of --email=', async () => {
-      await installScript('invoke-usermod');
-      succeedWith('');
       await setAccountPassword(installDir, '-x@example.com', 'Passw0rd1');
-      expect(lastCall().args[0]).toBe('--email=-x@example.com');
+      expect(usermodCalls()[0]!.args[0]).toBe('--email=-x@example.com');
+    });
+
+    it('does not restrict the email to the accounts the list returned', async () => {
+      cli.list = {
+        stdout: JSON.stringify([{ id: 'u1', email: 'a@example.com', name: '', is_admin: true, is_active: true }]),
+      };
+      await listAccounts(installDir);
+      await setAccountPassword(installDir, 'old-admin@example.com', 'Passw0rd1');
+      expect(usermodCalls()[0]!.args[0]).toBe('--email=old-admin@example.com');
     });
 
     it('extracts the message from the error line on stdout', async () => {
-      await installScript('invoke-usermod');
-      exitWith(
-        'some noise\n\u274c Password validation failed: Password must contain uppercase, lowercase, and numbers\n',
-        ''
-      );
+      cli.usermod = {
+        error: {},
+        stdout:
+          'some noise\n\u274c Password validation failed: Password must contain uppercase, lowercase, and numbers\n',
+      };
       expect(await setAccountPassword(installDir, 'a@example.com', 'weak')).toEqual({
         ok: false,
         reason: 'error',
@@ -169,33 +266,22 @@ describe('accounts', () => {
     });
 
     it('leaves the message intact when a short password occurs inside it', async () => {
-      await installScript('invoke-usermod');
-      exitWith('\u274c Password validation failed: Password must contain uppercase\n', '');
+      cli.usermod = { error: {}, stdout: '\u274c Password validation failed: Password must contain uppercase\n' };
       expect(await setAccountPassword(installDir, 'a@example.com', 'a')).toMatchObject({
         message: 'Password validation failed: Password must contain uppercase',
       });
     });
 
     it('reports a timeout when the process was killed', async () => {
-      await installScript('invoke-usermod');
-      exitWith('', 'noise', { killed: true, signal: 'SIGTERM' });
+      cli.usermod = { error: { killed: true, signal: 'SIGTERM' }, stderr: 'noise' };
       expect(await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1')).toMatchObject({
         message: 'Invoke did not respond in time.',
       });
     });
 
-    it('reports not-supported when the script is missing', async () => {
-      expect(await setAccountPassword(installDir, 'a@example.com', 'Passw0rd')).toMatchObject({
-        ok: false,
-        reason: 'not-supported',
-      });
-      expect(mocks.execFile).not.toHaveBeenCalled();
-    });
-
     it('never exposes the password in logs or in the returned error', async () => {
-      await installScript('invoke-usermod');
       const password = 'S3cret-Pa$$word';
-      exitWith(`\u274c Error: rejected ${password}\n`, '');
+      cli.usermod = { error: {}, stdout: `\u274c Error: rejected ${password}\n` };
       const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) =>
         vi.spyOn(console, m).mockImplementation(() => {})
       );
