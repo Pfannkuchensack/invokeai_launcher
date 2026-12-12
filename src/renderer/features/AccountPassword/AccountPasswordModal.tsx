@@ -136,8 +136,18 @@ export const AccountPasswordModal = memo(({ isOpen, onClose, installDir }: Props
           {load.type === 'loaded' && (
             <>
               <Text fontSize="md">
-                Accounts of the installation at <Strong>{installDir}</Strong>
+                Accounts of the installation at <Strong>{load.installation.root}</Strong>
               </Text>
+              <Text fontSize="sm" color="base.300">
+                Database: <Strong>{load.installation.database}</Strong>
+                {load.installation.databaseSetBy && ` (set by ${load.installation.databaseSetBy} in the environment)`}
+              </Text>
+              {!load.installation.isInstallDir && (
+                <Text fontSize="sm" color="warning.300">
+                  The environment sets INVOKEAI_ROOT, so Invoke and this dialog use that folder rather than the
+                  installation folder <Strong>{installDir}</Strong>.
+                </Text>
+              )}
               {accounts.length === 0 && (
                 <Text>
                   No accounts found. Accounts exist only in multiuser mode; Invoke asks for the administrator account on

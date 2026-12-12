@@ -436,6 +436,22 @@ export type InvokeAccount = {
 };
 
 /**
+ * The installation the account CLIs act on, as they report it. `root` can differ from the launcher's install dir when the
+ * environment sets `INVOKEAI_ROOT`.
+ */
+export type InvokeInstallation = {
+  root: string;
+  /** Absolute path of the SQLite file, or the literal "external database". */
+  database: string;
+  /** Environment variable that selects the database, if any. */
+  databaseSetBy: string | null;
+  /** Whether `root` is the launcher's install dir. */
+  isInstallDir: boolean;
+};
+
+export type AccountsListing = { accounts: InvokeAccount[]; installation: InvokeInstallation };
+
+/**
  * Outcome of an account operation. `not-supported` means the installed Invoke version lacks the CLI tool.
  */
 export type AccountsResult<T> =
@@ -448,7 +464,7 @@ export type AccountsResult<T> =
 type AccountsIpcEvents = Namespaced<
   'accounts',
   {
-    list: (installDir: string) => AccountsResult<InvokeAccount[]>;
+    list: (installDir: string) => AccountsResult<AccountsListing>;
     'set-password': (installDir: string, email: string, password: string) => AccountsResult<null>;
   }
 >;

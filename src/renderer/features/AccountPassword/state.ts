@@ -1,8 +1,8 @@
-import type { AccountsResult, InvokeAccount } from '@/shared/types';
+import type { AccountsListing, AccountsResult, InvokeAccount, InvokeInstallation } from '@/shared/types';
 
 type LoadState =
   | { type: 'loading' }
-  | { type: 'loaded'; accounts: InvokeAccount[] }
+  | { type: 'loaded'; accounts: InvokeAccount[]; installation: InvokeInstallation }
   | { type: 'not-supported'; message: string }
   | { type: 'error'; message: string };
 
@@ -23,7 +23,7 @@ export type State = {
 export type Action =
   | { type: 'open'; session: number }
   | { type: 'close' }
-  | { type: 'list-done'; session: number; result: AccountsResult<InvokeAccount[]> }
+  | { type: 'list-done'; session: number; result: AccountsResult<AccountsListing> }
   | { type: 'save-start'; session: number }
   | { type: 'save-done'; session: number; result: AccountsResult<null> }
   | { type: 'edit'; field: 'email' | 'password' | 'confirm'; value: string }
@@ -61,8 +61,9 @@ export const reducer = (state: State, action: Action): State => {
       const { result } = action;
       if (result.ok) {
         // With a single account there is nothing to choose.
-        const email = result.value.length === 1 ? result.value[0]!.email : state.email;
-        return { ...state, load: { type: 'loaded', accounts: result.value }, email };
+        const { accounts, installation } = result.value;
+        const email = accounts.length === 1 ? accounts[0]!.email : state.email;
+        return { ...state, load: { type: 'loaded', accounts, installation }, email };
       }
       return { ...state, load: { type: result.reason, message: result.message } };
     }

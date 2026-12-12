@@ -1,9 +1,11 @@
 import { execFile } from 'child_process';
+import fs from 'fs/promises';
+import path from 'path';
 
-import { withResult, withResultAsync } from '@/lib/result';
+import { withResultAsync } from '@/lib/result';
 import { getInvokeEnvAsync } from '@/main/invoke-env';
 import { getVenvScriptPath, pathExists } from '@/main/util';
-import type { AccountsResult, InvokeAccount } from '@/shared/types';
+import type { AccountsListing, AccountsResult, InvokeAccount, InvokeInstallation } from '@/shared/types';
 
 type CliOutput = { stdout: string; stderr: string };
 type CliFailure = Error & {
@@ -15,6 +17,7 @@ type CliFailure = Error & {
 };
 
 const TIMEOUT_MESSAGE = 'Invoke did not respond in time.';
+const CLI_ERROR_MESSAGE = "Invoke's account tools reported an error.";
 
 const NOT_SUPPORTED_MESSAGE =
   'This Invoke version cannot reset passwords from the launcher. Update Invoke to use this.';
@@ -86,7 +89,7 @@ const checkSupported = async (
   const help = await withResultAsync(() => runCli(installDir, env, 'invoke-usermod', ['--help']));
   if (help.isErr()) {
     const failure = help.error as CliFailure;
-    console.error(`[accounts] invoke-usermod --help failed: ${failure.message}`);
+    console.error(`[accounts] invoke-usermod --help failed (${describeFailure(failure)})`);
     return fail(failure.killed ? TIMEOUT_MESSAGE : "Could not run Invoke's account tools.");
   }
   return `${help.value.stdout}\n${help.value.stderr}`.includes(PASSWORD_STDIN_FLAG) ? null : notSupported();
@@ -105,25 +108,46 @@ const notSupported = (): AccountsResult<never> => ({
 });
 
 /**
- * `invoke-userlist --json` reports failures as `{"error": "..."}` on stderr.
+ * CLI output and `error.message` (which embeds stderr) are untrusted diagnostics: a malformed `db_url` can put a database
+ * password into them. Logs therefore carry only this, never CLI text.
+ */
+const describeFailure = (error: CliFailure) =>
+  error.killed ? 'timed out' : `exit code ${error.code ?? 'unknown'}${error.signal ? `, signal ${error.signal}` : ''}`;
+
+/**
+ * Masks credentials in a message the CLI wrote on purpose: URL userinfo (`scheme://user:pass@` -> `scheme://***@`) and
+ * `password=`, `passwd=`, `pwd=` pairs.
+ */
+export const redactCredentials = (text: string): string =>
+  text
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)\S*@/gi, '$1***@')
+    .replace(/\b(password|passwd|pwd)=("[^"]*"|'[^']*'|[^\s&;,]+)/gi, '$1=***');
+
+/**
+ * `invoke-userlist --json` reports failures as `{"error": "..."}` on stderr. Anything else is not shown.
  */
 const getUserlistErrorMessage = (error: CliFailure): string => {
   if (error.killed) {
     return TIMEOUT_MESSAGE;
   }
   const stderrLine = lastLine(error.stderr);
-  if (!stderrLine) {
-    return error.message;
-  }
-  try {
-    const parsed: unknown = JSON.parse(stderrLine);
-    if (parsed && typeof parsed === 'object' && 'error' in parsed && typeof parsed.error === 'string') {
-      return parsed.error;
+  if (stderrLine) {
+    try {
+      const parsed: unknown = JSON.parse(stderrLine);
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        'error' in parsed &&
+        typeof parsed.error === 'string' &&
+        parsed.error
+      ) {
+        return redactCredentials(parsed.error);
+      }
+    } catch {
+      // Not the JSON error object.
     }
-  } catch {
-    // Not the JSON error object - show the raw line.
   }
-  return stderrLine;
+  return CLI_ERROR_MESSAGE;
 };
 
 const parseAccounts = (stdout: string): InvokeAccount[] => {
@@ -143,24 +167,61 @@ const parseAccounts = (stdout: string): InvokeAccount[] => {
     }));
 };
 
+const comparable = async (p: string) => {
+  const real = await fs.realpath(p).catch(() => path.resolve(p));
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+};
+
+const parseInstallation = async (stdout: string, installDir: string): Promise<InvokeInstallation> => {
+  const parsed: unknown = JSON.parse(stdout);
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Unexpected installation format.');
+  }
+  const { root, database, database_set_by: databaseSetBy } = parsed as Record<string, unknown>;
+  if (typeof root !== 'string' || !root || typeof database !== 'string' || !database) {
+    throw new Error('Unexpected installation format.');
+  }
+  if (databaseSetBy !== null && typeof databaseSetBy !== 'string') {
+    throw new Error('Unexpected installation format.');
+  }
+  return {
+    root,
+    database,
+    databaseSetBy,
+    isInstallDir: (await comparable(root)) === (await comparable(installDir)),
+  };
+};
+
 /**
- * List the accounts of the given installation, without the internal system account.
+ * List the accounts of the given installation, without the internal system account, together with the root and database
+ * the CLIs actually act on (the environment can redirect both away from `installDir`).
  */
-export const listAccounts = async (installDir: string): Promise<AccountsResult<InvokeAccount[]>> => {
+export const listAccounts = async (installDir: string): Promise<AccountsResult<AccountsListing>> => {
   const env = await getInvokeEnvAsync(installDir);
   const unsupported = await checkSupported(installDir, env);
   if (unsupported) {
     return unsupported;
   }
-  const result = await withResultAsync(() => runCli(installDir, env, 'invoke-userlist', ['--json']));
-  if (result.isErr()) {
-    const message = getUserlistErrorMessage(result.error as CliFailure);
-    console.error(`[accounts] invoke-userlist failed: ${message}`);
-    return fail(message);
+  // `--installation` ships in the same Invoke release as `--password-stdin`, so the support check above covers it.
+  // One after the other: concurrent runs would both migrate an old `invokeai.yaml` and corrupt it and its backup.
+  const info = await withResultAsync(() => runCli(installDir, env, 'invoke-userlist', ['--json', '--installation']));
+  if (info.isErr()) {
+    const failure = info.error as CliFailure;
+    console.error(`[accounts] invoke-userlist --installation failed (${describeFailure(failure)})`);
+    return fail(getUserlistErrorMessage(failure));
   }
-  const parsed = withResult(() => parseAccounts(result.value.stdout));
+  const list = await withResultAsync(() => runCli(installDir, env, 'invoke-userlist', ['--json']));
+  if (list.isErr()) {
+    const failure = list.error as CliFailure;
+    console.error(`[accounts] invoke-userlist failed (${describeFailure(failure)})`);
+    return fail(getUserlistErrorMessage(failure));
+  }
+  const parsed = await withResultAsync(async () => ({
+    accounts: parseAccounts(list.value.stdout),
+    installation: await parseInstallation(info.value.stdout, installDir),
+  }));
   if (parsed.isErr()) {
-    console.error(`[accounts] invoke-userlist returned unparseable output: ${parsed.error.message}`);
+    console.error('[accounts] invoke-userlist returned unparseable output');
     return fail('Could not read the account list from Invoke.');
   }
   return { ok: true, value: parsed.value };
@@ -205,11 +266,11 @@ export const setAccountPassword = async (
     const marked = (failure.stdout ?? '').split(/\r?\n/).find((line) => line.trim().startsWith('❌'));
     const raw = failure.killed
       ? TIMEOUT_MESSAGE
-      : stripMarker(marked ?? '') || lastLine(failure.stderr) || 'Failed to set the password.';
+      : redactCredentials(stripMarker(marked ?? '')) || 'Failed to set the password.';
     // Defensive: never let the password travel back via a message that happens to echo it. Passwords that pass Invoke's
     // strength check are at least 8 characters; shorter ones never reach an error and would only garble the message.
     const message = password.length >= 8 ? raw.split(password).join('***') : raw;
-    console.error(`[accounts] invoke-usermod failed: ${message}`);
+    console.error(`[accounts] invoke-usermod failed (${describeFailure(failure)})`);
     return fail(message);
   }
   return { ok: true, value: null };

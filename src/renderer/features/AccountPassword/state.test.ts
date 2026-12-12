@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { InvokeAccount } from '@/shared/types';
+import type { InvokeAccount, InvokeInstallation } from '@/shared/types';
 
 import type { Action, State } from './state';
 import { canSubmit, findListedAccount, initialState, reducer } from './state';
@@ -14,12 +14,19 @@ const account = (email: string, extra: Partial<InvokeAccount> = {}): InvokeAccou
   ...extra,
 });
 
+const installation: InvokeInstallation = {
+  root: '/opt/invoke',
+  database: '/opt/invoke/databases/invokeai.db',
+  databaseSetBy: null,
+  isInstallDir: true,
+};
+
 const run = (actions: Action[], from: State = initialState) => actions.reduce(reducer, from);
 
 const loaded = (accounts: InvokeAccount[], session = 1) =>
   run([
     { type: 'open', session },
-    { type: 'list-done', session, result: { ok: true, value: accounts } },
+    { type: 'list-done', session, result: { ok: true, value: { accounts, installation } } },
   ]);
 
 const typed = (state: State, email: string, password = 'Passw0rd1', confirm = password) =>
@@ -37,6 +44,15 @@ describe('account password modal state', () => {
     expect(loaded([account('a@x.io')]).email).toBe('a@x.io');
     expect(loaded([account('a@x.io'), account('b@x.io')]).email).toBe('');
     expect(loaded([]).email).toBe('');
+  });
+
+  it('keeps the installation the CLI reported next to the accounts', () => {
+    const other = { ...installation, root: '/elsewhere', databaseSetBy: 'INVOKEAI_DB_DIR', isInstallDir: false };
+    const state = run([
+      { type: 'open', session: 1 },
+      { type: 'list-done', session: 1, result: { ok: true, value: { accounts: [], installation: other } } },
+    ]);
+    expect(state.load).toEqual({ type: 'loaded', accounts: [], installation: other });
   });
 
   it('maps a not-supported list result to its own state, keeping the message', () => {
@@ -118,7 +134,7 @@ describe('account password modal state', () => {
       const afterStale = reducer(reopened, {
         type: 'list-done',
         session: 1,
-        result: { ok: true, value: [account('old@x.io')] },
+        result: { ok: true, value: { accounts: [account('old@x.io')], installation } },
       });
       expect(afterStale.load).toEqual({ type: 'loading' });
     });

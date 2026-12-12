@@ -14,7 +14,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 vi.mock('electron', () => ({ app: {}, screen: {} }));
 vi.mock('shell-env', () => ({ shellEnvSync: mocks.shellEnv, shellEnv: mocks.shellEnvAsync }));
 
-import { listAccounts, setAccountPassword } from '@/main/accounts';
+import { listAccounts, redactCredentials, setAccountPassword } from '@/main/accounts';
 import { getInvokeEnv } from '@/main/invoke-env';
 import { getVenvScriptPath } from '@/main/util';
 
@@ -25,10 +25,21 @@ type Outcome = { stdout?: string; stderr?: string; error?: object };
 const HELP_WITH_STDIN = 'usage: invoke-usermod [-h] --email EMAIL [--password-stdin]';
 const HELP_WITHOUT_STDIN = 'usage: invoke-usermod [-h] --email EMAIL [--password PASSWORD]';
 
+const installationJson = (extra: object = {}, root = installDirForJson) =>
+  JSON.stringify({
+    root,
+    config_file: `${root}/invokeai.yaml`,
+    database: `${root}/databases/invokeai.db`,
+    database_set_by: null,
+    ...extra,
+  });
+let installDirForJson = '';
+
 /** What the fake CLIs answer. `--help` of invoke-usermod defaults to a version that supports `--password-stdin`. */
 const cli = {
   help: { stdout: HELP_WITH_STDIN } as Outcome,
   list: { stdout: '[]' } as Outcome,
+  installation: { stdout: '' } as Outcome,
   usermod: { stdout: '' } as Outcome,
 };
 /** What was written to the stdin of each spawned child, in call order. */
@@ -46,7 +57,13 @@ const respond = (outcome: Outcome, cb: ExecCallback) => {
 const installFakeExecFile = () => {
   stdinWrites = [];
   mocks.execFile.mockImplementation((file: string, args: string[], _o: ExecOptions, cb: ExecCallback) => {
-    const outcome = file.includes('invoke-userlist') ? cli.list : args.includes('--help') ? cli.help : cli.usermod;
+    const outcome = file.includes('invoke-userlist')
+      ? args.includes('--installation')
+        ? cli.installation
+        : cli.list
+      : args.includes('--help')
+        ? cli.help
+        : cli.usermod;
     const index = stdinWrites.push(undefined) - 1;
     respond(outcome, cb);
     return { stdin: { on: vi.fn(), end: (data: string) => (stdinWrites[index] = data) } };
@@ -77,10 +94,12 @@ describe('accounts', () => {
 
   beforeEach(async () => {
     installDir = await fs.mkdtemp(path.join(os.tmpdir(), 'accounts-test-'));
+    installDirForJson = installDir;
     mocks.shellEnv.mockReturnValue({});
     mocks.shellEnvAsync.mockResolvedValue({});
     cli.help = { stdout: HELP_WITH_STDIN };
     cli.list = { stdout: '[]' };
+    cli.installation = { stdout: installationJson() };
     cli.usermod = { stdout: '' };
     installFakeExecFile();
     await installBoth();
@@ -152,7 +171,7 @@ describe('accounts', () => {
       expect(process.cwd()).not.toBe(installDir);
       await listAccounts(installDir);
       await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1');
-      expect(calls()).toHaveLength(4);
+      expect(calls()).toHaveLength(5);
       for (const { options } of calls()) {
         expect(options.cwd).toBe(installDir);
         expect(options.env.INVOKEAI_ROOT).toBe('.');
@@ -185,7 +204,7 @@ describe('accounts', () => {
   describe('listAccounts', () => {
     it('requests JSON output', async () => {
       await listAccounts(installDir);
-      expect(userlistCalls()[0]!.args).toEqual(['--json']);
+      expect(userlistCalls()[1]!.args).toEqual(['--json']);
     });
 
     it('maps the accounts and drops the internal system account', async () => {
@@ -198,12 +217,112 @@ describe('accounts', () => {
       };
       expect(await listAccounts(installDir)).toEqual({
         ok: true,
-        value: [
-          { id: 'u1', email: 'a@example.com', name: 'Alice', is_admin: true, is_active: true },
-          { id: 'u2', email: 'b@example.com', name: '', is_admin: false, is_active: false },
-        ],
+        value: {
+          accounts: [
+            { id: 'u1', email: 'a@example.com', name: 'Alice', is_admin: true, is_active: true },
+            { id: 'u2', email: 'b@example.com', name: '', is_admin: false, is_active: false },
+          ],
+          installation: {
+            root: installDir,
+            database: `${installDir}/databases/invokeai.db`,
+            databaseSetBy: null,
+            isInstallDir: true,
+          },
+        },
       });
     });
+
+    it('runs --installation first and starts the list only after it has finished', async () => {
+      const events: string[] = [];
+      mocks.execFile.mockImplementation((file: string, args: string[], _o: ExecOptions, cb: ExecCallback) => {
+        const name = args.includes('--installation') ? 'installation' : args.includes('--help') ? 'help' : 'list';
+        events.push(`start ${name}`);
+        setTimeout(() => {
+          events.push(`end ${name}`);
+          respond(name === 'help' ? cli.help : name === 'list' ? cli.list : cli.installation, cb);
+        }, 10);
+        return { stdin: { on: vi.fn(), end: vi.fn() } };
+      });
+      await listAccounts(installDir);
+      expect(events).toEqual([
+        'start help',
+        'end help',
+        'start installation',
+        'end installation',
+        'start list',
+        'end list',
+      ]);
+    });
+
+    it('does not run the list when --installation fails', async () => {
+      cli.installation = { error: {}, stderr: '{"error": "bad config"}' };
+      expect(await listAccounts(installDir)).toMatchObject({ ok: false, message: 'bad config' });
+      expect(userlistCalls().map((c) => c.args)).toEqual([['--json', '--installation']]);
+    });
+
+    it('asks the installation of the same CLI with the same env and cwd', async () => {
+      await listAccounts(installDir);
+      const [info, list] = userlistCalls();
+      expect(info!.args).toEqual(['--json', '--installation']);
+      expect(list!.args).toEqual(['--json']);
+      expect(info!.options).toEqual(list!.options);
+    });
+
+    it('reports the root the CLI uses and the variable that sets the database', async () => {
+      cli.installation = { stdout: installationJson({ database_set_by: 'INVOKEAI_DB_DIR' }) };
+      expect(await listAccounts(installDir)).toMatchObject({
+        ok: true,
+        value: { installation: { isInstallDir: true, databaseSetBy: 'INVOKEAI_DB_DIR' } },
+      });
+    });
+
+    it('recognises a root that is a symlink or junction to the install dir', async () => {
+      const holder = await fs.mkdtemp(path.join(os.tmpdir(), 'accounts-link-'));
+      try {
+        const link = path.join(holder, 'link');
+        await fs.symlink(installDir, link, 'junction');
+        cli.installation = { stdout: installationJson({}, link) };
+        expect(await listAccounts(installDir)).toMatchObject({
+          ok: true,
+          value: { installation: { root: link, isInstallDir: true } },
+        });
+      } finally {
+        await fs.rm(holder, { recursive: true, force: true });
+      }
+    });
+
+    it.runIf(process.platform === 'win32')('ignores letter case of the root on Windows', async () => {
+      cli.installation = { stdout: installationJson({}, installDir.toUpperCase()) };
+      expect(await listAccounts(installDir)).toMatchObject({
+        ok: true,
+        value: { installation: { isInstallDir: true } },
+      });
+    });
+
+    it('reports a root that differs from the install dir', async () => {
+      const other = await fs.mkdtemp(path.join(os.tmpdir(), 'accounts-other-'));
+      try {
+        cli.installation = { stdout: installationJson({ database: 'external database' }, other) };
+        expect(await listAccounts(installDir)).toMatchObject({
+          ok: true,
+          value: { installation: { root: other, database: 'external database', isInstallDir: false } },
+        });
+      } finally {
+        await fs.rm(other, { recursive: true, force: true });
+      }
+    });
+
+    it.each(['not json', '[]', '{"root": "/x"}', '{"root":"/x","database":"d","database_set_by":3}'])(
+      'returns an error for unexpected installation output %j',
+      async (stdout) => {
+        cli.installation = { stdout };
+        expect(await listAccounts(installDir)).toEqual({
+          ok: false,
+          reason: 'error',
+          message: 'Could not read the account list from Invoke.',
+        });
+      }
+    );
 
     it('returns an error for invalid JSON', async () => {
       cli.list = { stdout: 'not json' };
@@ -221,6 +340,64 @@ describe('accounts', () => {
         ok: false,
         reason: 'error',
         message: 'Invoke did not respond in time.',
+      });
+    });
+  });
+
+  describe('credentials in CLI text', () => {
+    const SENTINEL = 'SENTINEL123';
+    const URL_WITH_SECRET = `mysql+pymysql://u:${SENTINEL}@h/db`;
+
+    const expectNothingLeaks = async (run: () => Promise<unknown>) => {
+      const spies = (['log', 'info', 'warn', 'error'] as const).map((m) =>
+        vi.spyOn(console, m).mockImplementation(() => {})
+      );
+      const result = await run();
+      expect(JSON.stringify(spies.flatMap((s) => s.mock.calls))).not.toContain(SENTINEL);
+      expect(JSON.stringify(result)).not.toContain(SENTINEL);
+      return result;
+    };
+
+    it('redacts URL userinfo and password-like pairs', () => {
+      expect(redactCredentials(`bad ${URL_WITH_SECRET} PASSWORD=x1 pwd='a b' passwd=y2`)).toBe(
+        'bad mysql+pymysql://***@h/db PASSWORD=*** pwd=*** passwd=***'
+      );
+    });
+
+    it.each([
+      ['list', 'list'],
+      ['installation', 'installation'],
+    ] as const)('redacts a JSON error of the %s call', async (_n, which) => {
+      cli[which] = { error: {}, stderr: `${JSON.stringify({ error: `Invalid db_url ${URL_WITH_SECRET}` })}\n` };
+      expect(await expectNothingLeaks(() => listAccounts(installDir))).toEqual({
+        ok: false,
+        reason: 'error',
+        message: 'Invalid db_url mysql+pymysql://***@h/db',
+      });
+    });
+
+    it('redacts the error line of usermod', async () => {
+      cli.usermod = { error: {}, stdout: `\u274c Cannot connect to ${URL_WITH_SECRET}\n` };
+      expect(
+        await expectNothingLeaks(() => setAccountPassword(installDir, 'a@example.com', 'Passw0rd1'))
+      ).toMatchObject({ message: 'Cannot connect to mysql+pymysql://***@h/db' });
+    });
+
+    it.each([
+      ['list', () => listAccounts(installDir)],
+      ['set password', () => setAccountPassword(installDir, 'a@example.com', 'Passw0rd1')],
+    ])('shows a generic message for raw stderr and error.message (%s)', async (_n, run) => {
+      const raw = {
+        error: { code: 1, message: `Command failed: ${URL_WITH_SECRET}` },
+        stderr: `Traceback ${URL_WITH_SECRET}`,
+      };
+      cli.list = raw;
+      cli.installation = raw;
+      cli.usermod = raw;
+      expect(await expectNothingLeaks(run)).toEqual({
+        ok: false,
+        reason: 'error',
+        message: _n === 'list' ? "Invoke's account tools reported an error." : 'Failed to set the password.',
       });
     });
   });
