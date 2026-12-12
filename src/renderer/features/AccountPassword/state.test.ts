@@ -47,11 +47,21 @@ describe('account password modal state', () => {
     expect(state.load).toEqual({ type: 'not-supported', message: 'update' });
   });
 
-  it('allows any typed email, listed or not, and finds listed accounts case-insensitively', () => {
+  it('allows any typed email, listed or not, and finds listed accounts by their exact trimmed email', () => {
     const state = typed(loaded([account('a@x.io', { is_active: false }), account('b@x.io')]), 'unlisted@x.io');
     expect(canSubmit(state)).toBe(true);
     expect(findListedAccount(state)).toBeUndefined();
-    expect(findListedAccount(typed(state, ' A@X.io '))?.is_active).toBe(false);
+    expect(findListedAccount(typed(state, ' a@x.io '))?.is_active).toBe(false);
+  });
+
+  it.each([
+    ['inactive one first', [account('Admin@x.io', { is_active: false }), account('admin@x.io')]],
+    ['inactive one last', [account('admin@x.io'), account('Admin@x.io', { is_active: false })]],
+  ])('matches emails differing only in case exactly (%s)', (_name, accounts) => {
+    const base = loaded(accounts);
+    expect(findListedAccount(typed(base, 'Admin@x.io'))?.is_active).toBe(false);
+    expect(findListedAccount(typed(base, 'admin@x.io'))?.is_active).toBe(true);
+    expect(findListedAccount(typed(base, 'ADMIN@x.io'))).toBeUndefined();
   });
 
   it('needs an email, a password and a matching confirmation', () => {

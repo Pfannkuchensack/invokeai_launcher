@@ -24,6 +24,7 @@ import type { ChangeEvent, FormEvent } from 'react';
 import { memo, useCallback, useEffect, useReducer, useRef } from 'react';
 import { PiEyeBold, PiEyeSlashBold } from 'react-icons/pi';
 
+import { Strong } from '@/renderer/common/Strong';
 import {
   canSubmit,
   findListedAccount,
@@ -134,6 +135,9 @@ export const AccountPasswordModal = memo(({ isOpen, onClose, installDir }: Props
           {load.type === 'error' && <Text color="error.300">{load.message}</Text>}
           {load.type === 'loaded' && (
             <>
+              <Text fontSize="md">
+                Accounts of the installation at <Strong>{installDir}</Strong>
+              </Text>
               {accounts.length === 0 && (
                 <Text>
                   No accounts found. Accounts exist only in multiuser mode; Invoke asks for the administrator account on

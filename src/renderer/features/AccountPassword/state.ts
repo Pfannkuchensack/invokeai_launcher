@@ -98,8 +98,9 @@ export const canSubmit = (state: State): boolean =>
   state.password !== '' &&
   state.password === state.confirm;
 
-/** The listed account matching the typed email, if any. The list is capped, so the typed email may match none. */
+/**
+ * The listed account the reset will act on. The CLI looks the (trimmed) email up exactly, so this matches exactly too.
+ * The list is capped, so the typed email may match none.
+ */
 export const findListedAccount = (state: State): InvokeAccount | undefined =>
-  state.load.type === 'loaded'
-    ? state.load.accounts.find((a) => a.email.toLowerCase() === state.email.trim().toLowerCase())
-    : undefined;
+  state.load.type === 'loaded' ? state.load.accounts.find((a) => a.email === state.email.trim()) : undefined;

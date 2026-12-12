@@ -47,6 +47,8 @@ const runCli = (
       {
         env: { ...env, PYTHONIOENCODING: 'utf-8' },
         encoding: 'utf8',
+        // Like the server (invoke-manager), so a relative INVOKEAI_ROOT resolves to the same installation.
+        cwd: installDir,
         timeout: CLI_TIMEOUT_MS,
         windowsHide: true,
       },
@@ -176,9 +178,18 @@ export const setAccountPassword = async (
   email: string,
   password: string
 ): Promise<AccountsResult<null>> => {
-  // Python's universal newlines would end the line early, and a shorter password than typed would be saved.
+  // Invoke reads one line from stdin and strips only a trailing CR/LF. A line feed would end the line early (a shorter
+  // password than typed would be saved); a CR inside would be kept, but is refused alongside it.
   if (/[\r\n]/.test(password)) {
     return fail('The password cannot contain line breaks.');
+  }
+  // A lone surrogate is written as U+FFFD, so the stored password would differ from the typed one and never match it.
+  if (!password.isWellFormed()) {
+    return fail('The password contains an invalid character.');
+  }
+  // Invoke decodes stdin as utf-8-sig and drops a leading BOM, so the saved password would differ from the typed one.
+  if (password.startsWith('\uFEFF')) {
+    return fail('The password cannot start with an invisible byte-order mark.');
   }
   const env = await getInvokeEnvAsync(installDir);
   const unsupported = await checkSupported(installDir, env);

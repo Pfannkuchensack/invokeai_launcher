@@ -19,7 +19,7 @@ import { getInvokeEnv } from '@/main/invoke-env';
 import { getVenvScriptPath } from '@/main/util';
 
 type ExecCallback = (error: Error | null, stdout: string, stderr: string) => void;
-type ExecOptions = { env: Record<string, string> };
+type ExecOptions = { env: Record<string, string>; cwd?: string };
 type Outcome = { stdout?: string; stderr?: string; error?: object };
 
 const HELP_WITH_STDIN = 'usage: invoke-usermod [-h] --email EMAIL [--password-stdin]';
@@ -146,6 +146,20 @@ describe('accounts', () => {
     });
   });
 
+  describe('working directory', () => {
+    it('runs every spawn in the installation directory, so a relative INVOKEAI_ROOT resolves like the server', async () => {
+      mocks.shellEnvAsync.mockResolvedValue({ INVOKEAI_ROOT: '.' });
+      expect(process.cwd()).not.toBe(installDir);
+      await listAccounts(installDir);
+      await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1');
+      expect(calls()).toHaveLength(4);
+      for (const { options } of calls()) {
+        expect(options.cwd).toBe(installDir);
+        expect(options.env.INVOKEAI_ROOT).toBe('.');
+      }
+    });
+  });
+
   describe('environment', () => {
     it('is the server environment plus PYTHONIOENCODING only', async () => {
       const saved = process.env.PYTHONUTF8;
@@ -237,6 +251,32 @@ describe('accounts', () => {
         expect(mocks.execFile).not.toHaveBeenCalled();
       }
     );
+
+    it('refuses a password starting with a byte-order mark without spawning anything', async () => {
+      expect(await setAccountPassword(installDir, 'a@example.com', '\uFEFFPassw0rd1')).toEqual({
+        ok: false,
+        reason: 'error',
+        message: 'The password cannot start with an invisible byte-order mark.',
+      });
+      expect(mocks.execFile).not.toHaveBeenCalled();
+    });
+
+    it.each(['Passw0rd1\uD800', '\uDC00Passw0rd1', 'Pass\uD83Dword1'])(
+      'refuses password %j with a lone surrogate without spawning anything',
+      async (password) => {
+        expect(await setAccountPassword(installDir, 'a@example.com', password)).toEqual({
+          ok: false,
+          reason: 'error',
+          message: 'The password contains an invalid character.',
+        });
+        expect(mocks.execFile).not.toHaveBeenCalled();
+      }
+    );
+
+    it('accepts a password with a valid surrogate pair (emoji)', async () => {
+      await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1\u{1F600}');
+      expect(stdinWrites.at(-1)).toBe('Passw0rd1\u{1F600}\n');
+    });
 
     it('passes an email starting with a dash as part of --email=', async () => {
       await setAccountPassword(installDir, '-x@example.com', 'Passw0rd1');
