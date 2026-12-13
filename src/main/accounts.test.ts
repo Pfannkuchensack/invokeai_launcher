@@ -414,7 +414,7 @@ describe('accounts', () => {
     });
   });
 
-  describe('serialization per installation', () => {
+  describe('account work queue', () => {
     /** Fake CLI whose children stay open until released; records how many are in flight at most. */
     const deferredCli = () => {
       let inFlight = 0;
@@ -451,7 +451,7 @@ describe('accounts', () => {
       return { drain, max: () => maxInFlight };
     };
 
-    it('lets at most one CLI child run per installation and completes every operation', async () => {
+    it('lets at most one CLI child run at a time and completes every operation', async () => {
       const fake = deferredCli();
       const results = Promise.all([
         listAccounts(installDir),
@@ -470,20 +470,20 @@ describe('accounts', () => {
       expect(await listAccounts(installDir)).toMatchObject({ ok: true });
     });
 
-    it('does not block another installation', async () => {
+    it('serializes installations whose environment names the same root', async () => {
       const fake = deferredCli();
-      const other = await fs.mkdtemp(path.join(os.tmpdir(), 'accounts-other-'));
+      const alias = await fs.mkdtemp(path.join(os.tmpdir(), 'accounts-alias-'));
       try {
-        const scriptPath = getVenvScriptPath(other, 'invoke-userlist');
-        await fs.mkdir(path.dirname(scriptPath), { recursive: true });
-        await fs.writeFile(scriptPath, '');
-        await fs.writeFile(getVenvScriptPath(other, 'invoke-usermod'), '');
-        const both = Promise.all([listAccounts(installDir), listAccounts(other)]);
+        await fs.mkdir(path.dirname(getVenvScriptPath(alias, 'invoke-userlist')), { recursive: true });
+        await fs.writeFile(getVenvScriptPath(alias, 'invoke-userlist'), '');
+        await fs.writeFile(getVenvScriptPath(alias, 'invoke-usermod'), '');
+        mocks.shellEnvAsync.mockResolvedValue({ INVOKEAI_ROOT: installDir });
+        const both = Promise.all([listAccounts(installDir), listAccounts(alias)]);
         await fake.drain(both);
-        await both;
-        expect(fake.max()).toBe(2);
+        expect(await both).toMatchObject([{ ok: true }, { ok: true }]);
+        expect(fake.max()).toBe(1);
       } finally {
-        await fs.rm(other, { recursive: true, force: true });
+        await fs.rm(alias, { recursive: true, force: true });
       }
     });
   });

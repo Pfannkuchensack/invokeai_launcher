@@ -3,6 +3,7 @@ import fs from 'fs/promises';
 import path from 'path';
 
 import { withResult, withResultAsync } from '@/lib/result';
+import { getIsServerActive, runAccountWork } from '@/main/account-queue';
 import { getInvokeEnvAsync } from '@/main/invoke-env';
 import { getVenvScriptPath, pathExists } from '@/main/util';
 import type { AccountsListing, AccountsResult, InvokeAccount, InvokeInstallation } from '@/shared/types';
@@ -19,6 +20,7 @@ type CliFailure = Error & {
 const TIMEOUT_MESSAGE = 'Invoke did not respond in time.';
 const TARGET_CHANGED_MESSAGE =
   "The installation's database changed since the accounts were loaded. Close and reopen this dialog to load them again.";
+const SERVER_ACTIVE_MESSAGE = 'Stop Invoke to reset passwords.';
 const CLI_ERROR_MESSAGE = "Invoke's account tools reported an error.";
 
 const NOT_SUPPORTED_MESSAGE =
@@ -107,28 +109,6 @@ const targetChanged = (): AccountsResult<never> => ({
   reason: 'target-changed',
   message: TARGET_CHANGED_MESSAGE,
 });
-
-/**
- * Runs account CLI work for one installation exclusively: the tools migrate an old `invokeai.yaml` and its backup, so
- * overlapping runs (e.g. a dialog closed and reopened while it still loads) would corrupt them. A failing operation
- * does not block the next one.
- */
-const queues = new Map<string, Promise<unknown>>();
-const exclusive = <T>(installDir: string, operation: () => Promise<T>): Promise<T> => {
-  const key = process.platform === 'win32' ? path.resolve(installDir).toLowerCase() : path.resolve(installDir);
-  const run = (queues.get(key) ?? Promise.resolve()).then(operation);
-  const settled = run.then(
-    () => {},
-    () => {}
-  );
-  queues.set(key, settled);
-  void settled.then(() => {
-    if (queues.get(key) === settled) {
-      queues.delete(key);
-    }
-  });
-  return run;
-};
 
 const lastLine = (text: string | undefined) => text?.trim().split(/\r?\n/).pop()?.trim() || undefined;
 
@@ -240,9 +220,13 @@ const parseInstallation = async (stdout: string, installDir: string): Promise<In
  * the CLIs actually act on (the environment can redirect both away from `installDir`).
  */
 export const listAccounts = (installDir: string): Promise<AccountsResult<AccountsListing>> =>
-  exclusive(installDir, () => listAccountsNow(installDir));
+  runAccountWork(() => listAccountsNow(installDir));
 
 const listAccountsNow = async (installDir: string): Promise<AccountsResult<AccountsListing>> => {
+  // Checked when the operation starts, not when it was queued: Launch waits for earlier work, later work is refused.
+  if (getIsServerActive()) {
+    return fail(SERVER_ACTIVE_MESSAGE);
+  }
   const env = await getInvokeEnvAsync(installDir);
   const unsupported = await checkSupported(installDir, env);
   if (unsupported) {
@@ -297,7 +281,7 @@ export const setAccountPassword = (
   password: string,
   databaseId: string
 ): Promise<AccountsResult<null>> =>
-  exclusive(installDir, () => setAccountPasswordNow(installDir, email, password, databaseId));
+  runAccountWork(() => setAccountPasswordNow(installDir, email, password, databaseId));
 
 const setAccountPasswordNow = async (
   installDir: string,
@@ -305,6 +289,9 @@ const setAccountPasswordNow = async (
   password: string,
   databaseId: string
 ): Promise<AccountsResult<null>> => {
+  if (getIsServerActive()) {
+    return fail(SERVER_ACTIVE_MESSAGE);
+  }
   // Invoke reads one line from stdin and strips only a trailing CR/LF. A line feed would end the line early (a shorter
   // password than typed would be saved); a CR inside would be kept, but is refused alongside it.
   if (/[\r\n]/.test(password)) {

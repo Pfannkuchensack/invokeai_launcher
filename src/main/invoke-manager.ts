@@ -9,9 +9,11 @@ import { join } from 'path';
 import { CommandRunner } from '@/lib/command-runner';
 import { SimpleLogger } from '@/lib/simple-logger';
 import { StringMatcher } from '@/lib/string-matcher';
+import { isAccountWorkPending, setServerActive, waitForAccountWork } from '@/main/account-queue';
 import { FIRST_RUN_MARKER_FILENAME } from '@/main/constants';
 import { getInvokeEnv } from '@/main/invoke-env';
 import { getInstallationDetails, manageWindowSize, pathExists } from '@/main/util';
+import { getIsInvokeProcessActive } from '@/shared/process-status';
 import type {
   InvokeProcessStatus,
   IpcEvents,
@@ -38,6 +40,9 @@ export class InvokeManager {
   private rows: number | undefined;
   private windowsClosingWithoutExiting: WeakSet<BrowserWindow>;
   private isRestartingWindow: boolean;
+  /** Bumped by every launch and by Shutdown, so a launch that is still preparing can tell it was cancelled. */
+  private launchGeneration = 0;
+  private exitPromise: Promise<void> | null = null;
 
   constructor(arg: {
     store: Store<StoreData>;
@@ -71,6 +76,8 @@ export class InvokeManager {
 
   updateStatus = (status: InvokeProcessStatus): void => {
     this.status = { ...status, timestamp: Date.now() };
+    // Every status change passes here, so no terminal status can leave the flag set.
+    setServerActive(getIsInvokeProcessActive(status));
     this.onStatusChange(this.status);
   };
 
@@ -84,8 +91,24 @@ export class InvokeManager {
   };
 
   startInvoke = async (location: string) => {
+    // The shutdown is memoized and tracks the old process; a new process started now would be left untracked.
+    if (this.exitPromise) {
+      this.log.info(c.yellow('Invoke is still shutting down. Launch again once it has stopped.\r\n'));
+      return;
+    }
+    const generation = ++this.launchGeneration;
+    const isCancelled = () => generation !== this.launchGeneration;
     this.lastRunningData = null;
     this.updateStatus({ type: 'starting' });
+
+    // Account tools and the server both migrate an old config; they must not run at the same time.
+    if (isAccountWorkPending()) {
+      this.log.info(c.yellow('Waiting for the account tools to finish...\r\n'));
+      await waitForAccountWork();
+      if (isCancelled()) {
+        return;
+      }
+    }
 
     // Clear logs from previous session
     this.sendClearLogs?.();
@@ -93,6 +116,11 @@ export class InvokeManager {
     const dirDetails = await getInstallationDetails(location);
     const firstRunMarkerPath = join(location, FIRST_RUN_MARKER_FILENAME);
     const isFirstRun = await pathExists(firstRunMarkerPath);
+
+    // Shutdown during the awaits above: `exitInvoke` already ended at `exited`, so just do not spawn.
+    if (isCancelled()) {
+      return;
+    }
 
     if (!dirDetails.isInstalled) {
       this.updateStatus({ type: 'error', error: { message: 'Invalid installation!' } });
@@ -439,10 +467,26 @@ export class InvokeManager {
   /**
    * Exit Invoke and wait for process to properly terminate
    */
-  exitInvoke = async (): Promise<void> => {
+  exitInvoke = (): Promise<void> => {
+    // A second Shutdown while the first is still killing must not change any status: `CommandRunner.kill` reports
+    // "not running" as soon as it starts, so a second run would end at `exited` while the process is still alive.
+    this.exitPromise ??= this.runExit().finally(() => {
+      this.exitPromise = null;
+    });
+    return this.exitPromise;
+  };
+
+  private runExit = async (): Promise<void> => {
     this.log.info(c.cyan('Shutting down...\r\n'));
+    // Cancels a launch that is still preparing (waiting for account tools, reading the installation).
+    this.launchGeneration++;
     this.updateStatus({ type: 'exiting' });
+    const hadProcess = this.commandRunner.isRunning();
     await this.killProcess();
+    // With a process, its exit handler ends at `exited`. Without one nothing would, and `exiting` would stick.
+    if (!hadProcess) {
+      this.updateStatus({ type: 'exited' });
+    }
     this.lastRunningData = null;
     this.closeWindow();
   };
@@ -605,7 +649,8 @@ export const createInvokeManager = (arg: {
     // Shut down Invoke whenever the process is still alive, regardless of status. Gating on specific statuses missed
     // the `window-crashed` case (process alive, UI window gone), which would orphan the Python process, leave uvicorn
     // bound to its port, and strand VRAM after the launcher quit.
-    if (invokeManager.isProcessRunning()) {
+    // A launch still waiting for account tools has no process yet, but must be cancelled too.
+    if (invokeManager.isProcessRunning() || invokeManager.getStatus().type === 'starting') {
       await invokeManager.exitInvoke();
     }
     ipcMain.removeHandler('invoke-process:start-invoke');
