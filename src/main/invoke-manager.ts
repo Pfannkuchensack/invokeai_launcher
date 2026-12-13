@@ -43,6 +43,11 @@ export class InvokeManager {
   /** Bumped by every launch and by Shutdown, so a launch that is still preparing can tell it was cancelled. */
   private launchGeneration = 0;
   private exitPromise: Promise<void> | null = null;
+  /**
+   * From spawning the server until its exit or a failed spawn. Unlike `CommandRunner.isRunning()` it stays true after a
+   * kill that gave up, which is when the old process is still alive but the runner has dropped it.
+   */
+  private processAlive = false;
 
   constructor(arg: {
     store: Store<StoreData>;
@@ -91,9 +96,16 @@ export class InvokeManager {
   };
 
   startInvoke = async (location: string) => {
-    // The shutdown is memoized and tracks the old process; a new process started now would be left untracked.
-    if (this.exitPromise) {
-      this.log.info(c.yellow('Invoke is still shutting down. Launch again once it has stopped.\r\n'));
+    // A second process started now would be left untracked, and the old one's exit would overwrite the new launch's
+    // status and close its window.
+    if (this.exitPromise || this.processAlive) {
+      this.log.info(
+        c.yellow(
+          this.exitPromise || this.status.type === 'exiting'
+            ? 'Invoke is still shutting down. Launch again once it has stopped.\r\n'
+            : 'Invoke is already running.\r\n'
+        )
+      );
       return;
     }
     const generation = ++this.launchGeneration;
@@ -146,11 +158,6 @@ export class InvokeManager {
       env.PYTORCH_ENABLE_MPS_FALLBACK = '1';
     }
 
-    // Clean up any previous command if it exists
-    if (this.commandRunner.isRunning()) {
-      this.commandRunner.kill();
-    }
-
     /**
      * Watch the process output for the indication that the server is running, then:
      * - Open the window
@@ -195,6 +202,7 @@ export class InvokeManager {
     });
 
     // Start the invoke process - we don't await this since it's a long-running process
+    this.processAlive = true;
     this.commandRunner
       .runCommand(
         dirDetails.invokeExecPath,
@@ -215,6 +223,7 @@ export class InvokeManager {
             urlWatcher.checkForMatch(data);
           },
           onExit: (exitCode, signal) => {
+            this.processAlive = false;
             if (this.status.type === 'exiting') {
               // If we are exiting, don't log the exit code/signal
               this.updateStatus({ type: 'exited' });
@@ -255,6 +264,7 @@ export class InvokeManager {
         }
       )
       .catch((error) => {
+        this.processAlive = false;
         this.updateStatus({ type: 'error', error: { message: error.message } });
         this.log.error(c.red(`Failed to start Invoke process: ${error.message}\r\n`));
       });
@@ -468,8 +478,8 @@ export class InvokeManager {
    * Exit Invoke and wait for process to properly terminate
    */
   exitInvoke = (): Promise<void> => {
-    // A second Shutdown while the first is still killing must not change any status: `CommandRunner.kill` reports
-    // "not running" as soon as it starts, so a second run would end at `exited` while the process is still alive.
+    // A second Shutdown while the first is still killing changes no status, kills nothing again and waits for the same
+    // kill.
     this.exitPromise ??= this.runExit().finally(() => {
       this.exitPromise = null;
     });
@@ -481,7 +491,7 @@ export class InvokeManager {
     // Cancels a launch that is still preparing (waiting for account tools, reading the installation).
     this.launchGeneration++;
     this.updateStatus({ type: 'exiting' });
-    const hadProcess = this.commandRunner.isRunning();
+    const hadProcess = this.processAlive;
     await this.killProcess();
     // With a process, its exit handler ends at `exited`. Without one nothing would, and `exiting` would stick.
     if (!hadProcess) {
@@ -572,8 +582,9 @@ export class InvokeManager {
   };
 
   /**
-   * Whether the underlying Invoke process is currently running. This is independent of the UI window - e.g. after a
-   * window crash the process is still alive.
+   * Whether the command runner holds a running Invoke process. This is independent of the UI window - e.g. after a
+   * window crash the process is still alive. It is false from the moment a kill starts, also when the kill gave up and
+   * the process lives on; quit leaves that process to `finishPendingPtyStops`.
    */
   isProcessRunning = (): boolean => {
     return this.commandRunner.isRunning();

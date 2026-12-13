@@ -3,7 +3,7 @@ import fs from 'fs/promises';
 import path from 'path';
 
 import { withResult, withResultAsync } from '@/lib/result';
-import { getIsServerActive, runAccountWork } from '@/main/account-queue';
+import { ACCOUNT_CLI_TIMEOUT_MS, getIsServerActive, isAccountWorkClosed, runAccountWork } from '@/main/account-queue';
 import { getInvokeEnvAsync } from '@/main/invoke-env';
 import { getVenvScriptPath, pathExists } from '@/main/util';
 import type { AccountsListing, AccountsResult, InvokeAccount, InvokeInstallation } from '@/shared/types';
@@ -17,10 +17,14 @@ type CliFailure = Error & {
   stderr?: string;
 };
 
+/** Rejection of `runCli` when the launcher is quitting and no child was spawned. */
+class NotStartedError extends Error {}
+
 const TIMEOUT_MESSAGE = 'Invoke did not respond in time.';
 const TARGET_CHANGED_MESSAGE =
   "The installation's database changed since the accounts were loaded. Close and reopen this dialog to load them again.";
 const SERVER_ACTIVE_MESSAGE = 'Stop Invoke to reset passwords.';
+const QUITTING_MESSAGE = 'The launcher is quitting.';
 const CLI_ERROR_MESSAGE = "Invoke's account tools reported an error.";
 
 const NOT_SUPPORTED_MESSAGE =
@@ -31,7 +35,6 @@ const PASSWORD_STDIN_FLAG = '--password-stdin';
 const EXPECT_DATABASE_ID_FLAG = '--expect-database-id';
 /** Exit status of the user CLIs when `--expect-database-id` does not match. The text is not parsed. */
 const DATABASE_CHANGED_EXIT_CODE = 3;
-const CLI_TIMEOUT_MS = 30_000;
 /** Internal account that is not a real user; it must never be offered for a password reset. */
 const SYSTEM_ACCOUNT_ID = 'system';
 
@@ -42,7 +45,8 @@ const SYSTEM_ACCOUNT_ID = 'system';
  * set, it would change how Invoke reads `invokeai.yaml`.
  * `env` is computed once per operation by the caller (resolving the login-shell env is slow).
  * `stdin`, if given, is written to the child's stdin, which is then closed.
- * Rejects with the exec error, which carries `code`, `killed`, `stdout` and `stderr`.
+ * Rejects with the exec error, which carries `code`, `killed`, `stdout` and `stderr`, or with `NotStartedError` when
+ * the launcher is quitting and no child was spawned.
  */
 const runCli = (
   installDir: string,
@@ -52,6 +56,12 @@ const runCli = (
   stdin?: string
 ): Promise<CliOutput> =>
   new Promise((resolve, reject) => {
+    // The one place a child is spawned: once the launcher is quitting, an operation that is already running must not
+    // start another one.
+    if (isAccountWorkClosed()) {
+      reject(new NotStartedError());
+      return;
+    }
     const child = execFile(
       getVenvScriptPath(installDir, script),
       args,
@@ -60,7 +70,7 @@ const runCli = (
         encoding: 'utf8',
         // Like the server (invoke-manager), so a relative INVOKEAI_ROOT resolves to the same installation.
         cwd: installDir,
-        timeout: CLI_TIMEOUT_MS,
+        timeout: ACCOUNT_CLI_TIMEOUT_MS,
         windowsHide: true,
       },
       (error, stdout, stderr) => {
@@ -83,8 +93,8 @@ const hasScript = (installDir: string, script: string) => pathExists(getVenvScri
 
 /**
  * Checks that this install's Invoke can be driven by the launcher: `invoke-userlist` exists and `invoke-usermod` can
- * read the password from stdin and check the database id. Older versions (e.g. 6.14.x) lack it, and their account tools also ignore `db_dir` in
- * `invokeai.yaml`, so they could edit a stale default database.
+ * read the password from stdin and check the database id. Older versions (e.g. 6.14.x) lack it, and their account
+ * tools also ignore `db_dir` in `invokeai.yaml`, so they could edit a stale default database.
  * Returns `null` when supported. A `--help` that fails to run is an error, not "unsupported": updating would not help.
  */
 const checkSupported = async (
@@ -123,11 +133,15 @@ const notSupported = (): AccountsResult<never> => ({
 });
 
 /**
- * CLI output and `error.message` (which embeds stderr) are untrusted diagnostics: a malformed `db_url` can put a database
- * password into them. Logs therefore carry only this, never CLI text.
+ * CLI output and `error.message` (which embeds stderr) are untrusted diagnostics: a malformed `db_url` can put a
+ * database password into them. Logs therefore carry only this, never CLI text.
  */
 const describeFailure = (error: CliFailure) =>
-  error.killed ? 'timed out' : `exit code ${error.code ?? 'unknown'}${error.signal ? `, signal ${error.signal}` : ''}`;
+  error instanceof NotStartedError
+    ? 'not started: the launcher is quitting'
+    : error.killed
+      ? 'timed out'
+      : `exit code ${error.code ?? 'unknown'}${error.signal ? `, signal ${error.signal}` : ''}`;
 
 /**
  * Masks credentials in a message the CLI wrote on purpose: URL userinfo (`scheme://user:pass@` -> `scheme://***@`) and
@@ -224,6 +238,9 @@ export const listAccounts = (installDir: string): Promise<AccountsResult<Account
 
 const listAccountsNow = async (installDir: string): Promise<AccountsResult<AccountsListing>> => {
   // Checked when the operation starts, not when it was queued: Launch waits for earlier work, later work is refused.
+  if (isAccountWorkClosed()) {
+    return fail(QUITTING_MESSAGE);
+  }
   if (getIsServerActive()) {
     return fail(SERVER_ACTIVE_MESSAGE);
   }
@@ -289,6 +306,9 @@ const setAccountPasswordNow = async (
   password: string,
   databaseId: string
 ): Promise<AccountsResult<null>> => {
+  if (isAccountWorkClosed()) {
+    return fail(QUITTING_MESSAGE);
+  }
   if (getIsServerActive()) {
     return fail(SERVER_ACTIVE_MESSAGE);
   }

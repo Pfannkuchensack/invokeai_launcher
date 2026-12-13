@@ -218,6 +218,22 @@ describe('launching while account tools run', () => {
     });
   });
 
+  it('treats a failed spawn as no server: Shutdown ends at `exited`, account work is allowed and Launch works again', async () => {
+    mocks.runCommand.mockRejectedValueOnce(new Error('File not found'));
+    const { invoke } = makeManager();
+    await invoke.startInvoke('/inst');
+    await settle();
+    expect(invoke.getStatus().type).toBe('error');
+
+    await invoke.exitInvoke();
+    expect(invoke.getStatus().type).toBe('exited');
+    expect(getIsServerActive()).toBe(false);
+    expect(await listAccounts('/inst')).toMatchObject({ ok: false, reason: 'not-supported' });
+
+    await invoke.startInvoke('/inst');
+    expect(mocks.runCommand).toHaveBeenCalledTimes(2);
+  });
+
   describe('Shutdown while Launch is still preparing', () => {
     const ALLOWED = { ok: false, reason: 'not-supported' };
 
@@ -364,6 +380,10 @@ describe('launching while account tools run', () => {
         proc.finishKill!();
         await exit;
         expect(mocks.kill).toHaveBeenCalledTimes(round);
+        if (round === 1) {
+          // The first server is gone before the next Launch.
+          mocks.runCommand.mock.calls[0]![3].onExit(1, 0);
+        }
       }
       expect(invoke.getStatus().type).toBe('exiting');
     });
@@ -380,9 +400,43 @@ describe('launching while account tools run', () => {
       expect(invoke.getStatus().type).toBe('exiting');
       expect(getIsServerActive()).toBe(true);
 
+      // A second Shutdown must not end at `exited` and let account work in while the old server is still alive.
+      await invoke.exitInvoke();
+      expect(invoke.getStatus().type).toBe('exiting');
+      expect(getIsServerActive()).toBe(true);
+      expect(await listAccounts('/inst')).toEqual({
+        ok: false,
+        reason: 'error',
+        message: 'Stop Invoke to reset passwords.',
+      });
+      expect(mocks.kill).toHaveBeenCalledTimes(1);
+
       onExit(1, 0);
       expect(invoke.getStatus().type).toBe('exited');
       expect(getIsServerActive()).toBe(false);
+      expect(await listAccounts('/inst')).toMatchObject({ ok: false, reason: 'not-supported' });
+    });
+
+    it('refuses a Launch while the old server is still alive after a kill gave up, then allows it after `onExit`', async () => {
+      const { invoke, ipcRawOutput } = makeManager();
+      const proc = fakeProcess();
+      await invoke.startInvoke('/inst');
+      const { onExit } = mocks.runCommand.mock.calls[0]![3];
+      proc.running = true;
+      const exit = invoke.exitInvoke();
+      proc.finishKill!();
+      await exit;
+      const statusBefore = invoke.getStatus();
+
+      await invoke.startInvoke('/inst');
+      expect(mocks.runCommand).toHaveBeenCalledTimes(1);
+      expect(invoke.getStatus()).toBe(statusBefore);
+      expect(ipcRawOutput.mock.calls.join('')).toContain('still shutting down');
+
+      onExit(1, 0);
+      await invoke.startInvoke('/inst');
+      expect(mocks.runCommand).toHaveBeenCalledTimes(2);
+      expect(invoke.getStatus().type).toBe('starting');
     });
 
     it('refuses a Launch while a Shutdown is in flight, without spawning or changing the status', async () => {
@@ -400,6 +454,7 @@ describe('launching while account tools run', () => {
 
       proc.finishKill!();
       await exit;
+      mocks.runCommand.mock.calls[0]![3].onExit(1, 0);
       await invoke.startInvoke('/inst');
       expect(mocks.runCommand).toHaveBeenCalledTimes(2);
     });

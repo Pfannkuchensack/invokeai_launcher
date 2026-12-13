@@ -22,9 +22,22 @@ export const runAccountWork = <T>(operation: () => Promise<T>): Promise<T> => {
 
 export const isAccountWorkPending = () => pending > 0;
 
+let isClosed = false;
+
+/**
+ * Called once when the launcher quits. No CLI child is spawned from then on: a running operation stops after the child
+ * it is waiting for, later ones do not start. Quitting kills no child (one may be migrating the config); each still
+ * ends within its own timeout.
+ */
+export const closeAccountWork = () => {
+  isClosed = true;
+};
+
+export const isAccountWorkClosed = () => isClosed;
+
 /**
  * Resolves once the work queued so far has finished. Never rejects. Work queued afterwards is not awaited: it is
- * refused while the server is active, before any CLI runs.
+ * refused while the server is active or once the queue is closed, before any CLI runs.
  */
 export const waitForAccountWork = async (): Promise<void> => {
   await tail;
@@ -38,3 +51,9 @@ export const setServerActive = (value: boolean) => {
 };
 
 export const getIsServerActive = () => isServerActive;
+
+/**
+ * Timeout `runCli` passes to `execFile`, which kills the child after it, so no child outlives it. The quit bound in
+ * `shutdown.ts` derives from it.
+ */
+export const ACCOUNT_CLI_TIMEOUT_MS = 30_000;
