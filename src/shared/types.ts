@@ -443,6 +443,8 @@ export type InvokeInstallation = {
   root: string;
   /** Absolute path of the SQLite file, or the literal "external database". */
   database: string;
+  /** Opaque id of that database; the reset passes it back so it only runs against the database that was shown. */
+  databaseId: string;
   /** Environment variable that selects the database, if any. */
   databaseSetBy: string | null;
   /** Whether `root` is the launcher's install dir. */
@@ -452,11 +454,11 @@ export type InvokeInstallation = {
 export type AccountsListing = { accounts: InvokeAccount[]; installation: InvokeInstallation };
 
 /**
- * Outcome of an account operation. `not-supported` means the installed Invoke version lacks the CLI tool.
+ * Outcome of an account operation. `not-supported` means the installed Invoke version lacks the CLI tool, `target-changed` that the configured database is no longer the one that was listed.
  */
 export type AccountsResult<T> =
   | { ok: true; value: T }
-  | { ok: false; reason: 'not-supported' | 'error'; message: string };
+  | { ok: false; reason: 'not-supported' | 'error' | 'target-changed'; message: string };
 
 /**
  * Accounts API. Main process handles these events, renderer process invokes them.
@@ -465,7 +467,7 @@ type AccountsIpcEvents = Namespaced<
   'accounts',
   {
     list: (installDir: string) => AccountsResult<AccountsListing>;
-    'set-password': (installDir: string, email: string, password: string) => AccountsResult<null>;
+    'set-password': (installDir: string, email: string, password: string, databaseId: string) => AccountsResult<null>;
   }
 >;
 

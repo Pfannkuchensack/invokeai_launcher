@@ -22,13 +22,16 @@ type ExecCallback = (error: Error | null, stdout: string, stderr: string) => voi
 type ExecOptions = { env: Record<string, string>; cwd?: string };
 type Outcome = { stdout?: string; stderr?: string; error?: object };
 
-const HELP_WITH_STDIN = 'usage: invoke-usermod [-h] --email EMAIL [--password-stdin]';
+const HELP_WITH_STDIN = 'usage: invoke-usermod [-h] --email EMAIL [--password-stdin] [--expect-database-id ID]';
+const HELP_WITHOUT_EXPECT = 'usage: invoke-usermod [-h] --email EMAIL [--password-stdin]';
+const DB_ID = 'b'.repeat(64);
 const HELP_WITHOUT_STDIN = 'usage: invoke-usermod [-h] --email EMAIL [--password PASSWORD]';
 
 const installationJson = (extra: object = {}, root = installDirForJson) =>
   JSON.stringify({
     root,
     config_file: `${root}/invokeai.yaml`,
+    database_id: DB_ID,
     database: `${root}/databases/invokeai.db`,
     database_set_by: null,
     ...extra,
@@ -44,6 +47,8 @@ const cli = {
 };
 /** What was written to the stdin of each spawned child, in call order. */
 let stdinWrites: Array<string | undefined>;
+/** Id of the database the fake CLIs currently open. */
+let currentDbId = DB_ID;
 
 const respond = (outcome: Outcome, cb: ExecCallback) => {
   const { stdout = '', stderr = '', error } = outcome;
@@ -65,7 +70,12 @@ const installFakeExecFile = () => {
         ? cli.help
         : cli.usermod;
     const index = stdinWrites.push(undefined) - 1;
-    respond(outcome, cb);
+    const expected = args.find((a) => a.startsWith('--expect-database-id='))?.split('=')[1];
+    // Like the real CLIs: a database other than the expected one stops the command with exit status 3.
+    respond(
+      expected !== undefined && expected !== currentDbId ? { error: { code: 3 }, stderr: 'changed' } : outcome,
+      cb
+    );
     return { stdin: { on: vi.fn(), end: (data: string) => (stdinWrites[index] = data) } };
   });
 };
@@ -101,6 +111,7 @@ describe('accounts', () => {
     cli.list = { stdout: '[]' };
     cli.installation = { stdout: installationJson() };
     cli.usermod = { stdout: '' };
+    currentDbId = DB_ID;
     installFakeExecFile();
     await installBoth();
   });
@@ -114,7 +125,7 @@ describe('accounts', () => {
   describe('compatibility gate', () => {
     it.each([
       ['list', () => listAccounts(installDir)],
-      ['set password', () => setAccountPassword(installDir, 'a@example.com', 'Passw0rd1')],
+      ['set password', () => setAccountPassword(installDir, 'a@example.com', 'Passw0rd1', DB_ID)],
     ])('%s: --help without --password-stdin is not supported and neither lists nor writes', async (_n, run) => {
       cli.help = { stdout: HELP_WITHOUT_STDIN };
       expect(await run()).toMatchObject({ ok: false, reason: 'not-supported' });
@@ -125,7 +136,7 @@ describe('accounts', () => {
     it('reports a failing --help as an error, not as unsupported, and neither lists nor writes', async () => {
       cli.help = { error: { code: 2 }, stderr: 'boom' };
       expect(await listAccounts(installDir)).toMatchObject({ ok: false, reason: 'error' });
-      expect(await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1')).toMatchObject({
+      expect(await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1', DB_ID)).toMatchObject({
         ok: false,
         reason: 'error',
       });
@@ -143,7 +154,7 @@ describe('accounts', () => {
     });
 
     it('resolves the login-shell environment once per operation, asynchronously', async () => {
-      await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1');
+      await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1', DB_ID);
       expect(mocks.shellEnvAsync).toHaveBeenCalledTimes(1);
       expect(mocks.shellEnv).not.toHaveBeenCalled();
       expect(calls()).toHaveLength(2);
@@ -152,7 +163,7 @@ describe('accounts', () => {
     it.each(['invoke-userlist', 'invoke-usermod'])('is not supported when %s is missing', async (name) => {
       await fs.rm(getVenvScriptPath(installDir, name));
       expect(await listAccounts(installDir)).toMatchObject({ ok: false, reason: 'not-supported' });
-      expect(await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1')).toMatchObject({
+      expect(await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1', DB_ID)).toMatchObject({
         reason: 'not-supported',
       });
       expect(userlistCalls()).toHaveLength(0);
@@ -170,7 +181,7 @@ describe('accounts', () => {
       mocks.shellEnvAsync.mockResolvedValue({ INVOKEAI_ROOT: '.' });
       expect(process.cwd()).not.toBe(installDir);
       await listAccounts(installDir);
-      await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1');
+      await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1', DB_ID);
       expect(calls()).toHaveLength(5);
       for (const { options } of calls()) {
         expect(options.cwd).toBe(installDir);
@@ -204,7 +215,7 @@ describe('accounts', () => {
   describe('listAccounts', () => {
     it('requests JSON output', async () => {
       await listAccounts(installDir);
-      expect(userlistCalls()[1]!.args).toEqual(['--json']);
+      expect(userlistCalls()[1]!.args).toEqual(['--json', `--expect-database-id=${DB_ID}`]);
     });
 
     it('maps the accounts and drops the internal system account', async () => {
@@ -225,6 +236,7 @@ describe('accounts', () => {
           installation: {
             root: installDir,
             database: `${installDir}/databases/invokeai.db`,
+            databaseId: DB_ID,
             databaseSetBy: null,
             isInstallDir: true,
           },
@@ -264,7 +276,7 @@ describe('accounts', () => {
       await listAccounts(installDir);
       const [info, list] = userlistCalls();
       expect(info!.args).toEqual(['--json', '--installation']);
-      expect(list!.args).toEqual(['--json']);
+      expect(list!.args).toEqual(['--json', `--expect-database-id=${DB_ID}`]);
       expect(info!.options).toEqual(list!.options);
     });
 
@@ -312,17 +324,21 @@ describe('accounts', () => {
       }
     });
 
-    it.each(['not json', '[]', '{"root": "/x"}', '{"root":"/x","database":"d","database_set_by":3}'])(
-      'returns an error for unexpected installation output %j',
-      async (stdout) => {
-        cli.installation = { stdout };
-        expect(await listAccounts(installDir)).toEqual({
-          ok: false,
-          reason: 'error',
-          message: 'Could not read the account list from Invoke.',
-        });
-      }
-    );
+    it.each([
+      'not json',
+      '[]',
+      '{"root": "/x"}',
+      '{"root":"/x","database":"d","database_id":"i","database_set_by":3}',
+      '{"root":"/x","database":"d","database_set_by":null}',
+      '{"root":"/x","database":"d","database_id":"","database_set_by":null}',
+    ])('returns an error for unexpected installation output %j', async (stdout) => {
+      cli.installation = { stdout };
+      expect(await listAccounts(installDir)).toEqual({
+        ok: false,
+        reason: 'error',
+        message: 'Could not read the account list from Invoke.',
+      });
+    });
 
     it('returns an error for invalid JSON', async () => {
       cli.list = { stdout: 'not json' };
@@ -341,6 +357,134 @@ describe('accounts', () => {
         reason: 'error',
         message: 'Invoke did not respond in time.',
       });
+    });
+  });
+
+  describe('database binding', () => {
+    const PASSWORD = 'Passw0rd1-SENTINEL';
+
+    it('keeps the database id of the installation call', async () => {
+      expect(await listAccounts(installDir)).toMatchObject({
+        ok: true,
+        value: { installation: { databaseId: DB_ID } },
+      });
+    });
+
+    it('requires both --password-stdin and --expect-database-id in the usermod help', async () => {
+      cli.help = { stdout: HELP_WITHOUT_EXPECT };
+      expect(await listAccounts(installDir)).toMatchObject({ ok: false, reason: 'not-supported' });
+      expect(await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1', DB_ID)).toMatchObject({
+        reason: 'not-supported',
+      });
+      expect(userlistCalls()).toHaveLength(0);
+      expect(usermodCalls()).toHaveLength(0);
+    });
+
+    it('reports target-changed when the database changed between --installation and the list', async () => {
+      cli.installation = { stdout: installationJson({ database_id: 'c'.repeat(64) }) };
+      expect(await listAccounts(installDir)).toEqual({
+        ok: false,
+        reason: 'target-changed',
+        message: expect.stringContaining('Close and reopen this dialog'),
+      });
+    });
+
+    it('does not reset anything after the shell override changed between list and save', async () => {
+      const listed = await listAccounts(installDir);
+      expect(listed).toMatchObject({ ok: true });
+      currentDbId = 'c'.repeat(64);
+      const spies = (['log', 'info', 'warn', 'error'] as const).map((m) =>
+        vi.spyOn(console, m).mockImplementation(() => {})
+      );
+      const result = await setAccountPassword(installDir, 'a@example.com', PASSWORD, DB_ID);
+      expect(result).toEqual({
+        ok: false,
+        reason: 'target-changed',
+        message: expect.stringContaining('Close and reopen this dialog'),
+      });
+      expect(JSON.stringify([result, spies.flatMap((x) => x.mock.calls)])).not.toContain(PASSWORD);
+    });
+
+    it('reports target-changed for exit 3 of usermod even if it printed another message', async () => {
+      cli.usermod = { error: { code: 3 }, stdout: '\u274c Error: something else\n' };
+      expect(await setAccountPassword(installDir, 'a@example.com', PASSWORD, DB_ID)).toMatchObject({
+        ok: false,
+        reason: 'target-changed',
+      });
+    });
+  });
+
+  describe('serialization per installation', () => {
+    /** Fake CLI whose children stay open until released; records how many are in flight at most. */
+    const deferredCli = () => {
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const pending: Array<() => void> = [];
+      mocks.execFile.mockImplementation((_f: string, args: string[], _o: ExecOptions, cb: ExecCallback) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        pending.push(() => {
+          inFlight--;
+          const file = _f;
+          const outcome = file.includes('invoke-userlist')
+            ? args.includes('--installation')
+              ? cli.installation
+              : cli.list
+            : args.includes('--help')
+              ? cli.help
+              : cli.usermod;
+          respond(outcome, cb);
+        });
+        return { stdin: { on: vi.fn(), end: vi.fn() } };
+      });
+      /** Finish children one by one until `work` has settled; bounded, so a hang fails fast. */
+      const drain = async (work: Promise<unknown>) => {
+        const state = { isSettled: false };
+        void work.finally(() => (state.isSettled = true)).catch(() => {});
+        for (let i = 0; i < 200 && !state.isSettled; i++) {
+          await new Promise<void>((r) => {
+            setTimeout(r, 1);
+          });
+          pending.shift()?.();
+        }
+      };
+      return { drain, max: () => maxInFlight };
+    };
+
+    it('lets at most one CLI child run per installation and completes every operation', async () => {
+      const fake = deferredCli();
+      const results = Promise.all([
+        listAccounts(installDir),
+        listAccounts(installDir),
+        setAccountPassword(installDir, 'a@example.com', 'Passw0rd1', DB_ID),
+      ]);
+      await fake.drain(results);
+      expect(await results).toMatchObject([{ ok: true }, { ok: true }, { ok: true }]);
+      expect(fake.max()).toBe(1);
+    });
+
+    it('does not let a failed operation block the next one', async () => {
+      // A rejecting operation (the login-shell env can fail to resolve), not just one that returns an error result.
+      mocks.shellEnvAsync.mockRejectedValueOnce(new Error('shell env failed'));
+      await expect(listAccounts(installDir)).rejects.toThrow('shell env failed');
+      expect(await listAccounts(installDir)).toMatchObject({ ok: true });
+    });
+
+    it('does not block another installation', async () => {
+      const fake = deferredCli();
+      const other = await fs.mkdtemp(path.join(os.tmpdir(), 'accounts-other-'));
+      try {
+        const scriptPath = getVenvScriptPath(other, 'invoke-userlist');
+        await fs.mkdir(path.dirname(scriptPath), { recursive: true });
+        await fs.writeFile(scriptPath, '');
+        await fs.writeFile(getVenvScriptPath(other, 'invoke-usermod'), '');
+        const both = Promise.all([listAccounts(installDir), listAccounts(other)]);
+        await fake.drain(both);
+        await both;
+        expect(fake.max()).toBe(2);
+      } finally {
+        await fs.rm(other, { recursive: true, force: true });
+      }
     });
   });
 
@@ -379,13 +523,13 @@ describe('accounts', () => {
     it('redacts the error line of usermod', async () => {
       cli.usermod = { error: {}, stdout: `\u274c Cannot connect to ${URL_WITH_SECRET}\n` };
       expect(
-        await expectNothingLeaks(() => setAccountPassword(installDir, 'a@example.com', 'Passw0rd1'))
+        await expectNothingLeaks(() => setAccountPassword(installDir, 'a@example.com', 'Passw0rd1', DB_ID))
       ).toMatchObject({ message: 'Cannot connect to mysql+pymysql://***@h/db' });
     });
 
     it.each([
       ['list', () => listAccounts(installDir)],
-      ['set password', () => setAccountPassword(installDir, 'a@example.com', 'Passw0rd1')],
+      ['set password', () => setAccountPassword(installDir, 'a@example.com', 'Passw0rd1', DB_ID)],
     ])('shows a generic message for raw stderr and error.message (%s)', async (_n, run) => {
       const raw = {
         error: { code: 1, message: `Command failed: ${URL_WITH_SECRET}` },
@@ -406,10 +550,13 @@ describe('accounts', () => {
     it.each(['Passw0rd', '-Passw0rd', 'pass word "q" \'s\' $x', 'Pässwörd1ß', ''])(
       'writes password %j to stdin as exactly one line and keeps it out of argv',
       async (password) => {
-        expect(await setAccountPassword(installDir, 'a@example.com', password)).toEqual({ ok: true, value: null });
+        expect(await setAccountPassword(installDir, 'a@example.com', password, DB_ID)).toEqual({
+          ok: true,
+          value: null,
+        });
         const [call] = usermodCalls();
         expect(call!.file).toBe(getVenvScriptPath(installDir, 'invoke-usermod'));
-        expect(call!.args).toEqual(['--email=a@example.com', '--password-stdin']);
+        expect(call!.args).toEqual(['--email=a@example.com', '--password-stdin', `--expect-database-id=${DB_ID}`]);
         expect(call!.args.join('\n')).not.toContain(password || '\u0000');
         // stdinWrites is indexed by spawn order; spawn 0 is the --help check.
         expect(stdinWrites).toEqual([undefined, `${password}\n`]);
@@ -420,7 +567,7 @@ describe('accounts', () => {
     it.each(['Passw0rd1\nextra', 'Passw0rd1\r', '\nPassw0rd1'])(
       'refuses password %j with line breaks without spawning anything',
       async (password) => {
-        expect(await setAccountPassword(installDir, 'a@example.com', password)).toEqual({
+        expect(await setAccountPassword(installDir, 'a@example.com', password, DB_ID)).toEqual({
           ok: false,
           reason: 'error',
           message: 'The password cannot contain line breaks.',
@@ -430,7 +577,7 @@ describe('accounts', () => {
     );
 
     it('refuses a password starting with a byte-order mark without spawning anything', async () => {
-      expect(await setAccountPassword(installDir, 'a@example.com', '\uFEFFPassw0rd1')).toEqual({
+      expect(await setAccountPassword(installDir, 'a@example.com', '\uFEFFPassw0rd1', DB_ID)).toEqual({
         ok: false,
         reason: 'error',
         message: 'The password cannot start with an invisible byte-order mark.',
@@ -441,7 +588,7 @@ describe('accounts', () => {
     it.each(['Passw0rd1\uD800', '\uDC00Passw0rd1', 'Pass\uD83Dword1'])(
       'refuses password %j with a lone surrogate without spawning anything',
       async (password) => {
-        expect(await setAccountPassword(installDir, 'a@example.com', password)).toEqual({
+        expect(await setAccountPassword(installDir, 'a@example.com', password, DB_ID)).toEqual({
           ok: false,
           reason: 'error',
           message: 'The password contains an invalid character.',
@@ -451,12 +598,12 @@ describe('accounts', () => {
     );
 
     it('accepts a password with a valid surrogate pair (emoji)', async () => {
-      await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1\u{1F600}');
+      await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1\u{1F600}', DB_ID);
       expect(stdinWrites.at(-1)).toBe('Passw0rd1\u{1F600}\n');
     });
 
     it('passes an email starting with a dash as part of --email=', async () => {
-      await setAccountPassword(installDir, '-x@example.com', 'Passw0rd1');
+      await setAccountPassword(installDir, '-x@example.com', 'Passw0rd1', DB_ID);
       expect(usermodCalls()[0]!.args[0]).toBe('--email=-x@example.com');
     });
 
@@ -465,7 +612,7 @@ describe('accounts', () => {
         stdout: JSON.stringify([{ id: 'u1', email: 'a@example.com', name: '', is_admin: true, is_active: true }]),
       };
       await listAccounts(installDir);
-      await setAccountPassword(installDir, 'old-admin@example.com', 'Passw0rd1');
+      await setAccountPassword(installDir, 'old-admin@example.com', 'Passw0rd1', DB_ID);
       expect(usermodCalls()[0]!.args[0]).toBe('--email=old-admin@example.com');
     });
 
@@ -475,7 +622,7 @@ describe('accounts', () => {
         stdout:
           'some noise\n\u274c Password validation failed: Password must contain uppercase, lowercase, and numbers\n',
       };
-      expect(await setAccountPassword(installDir, 'a@example.com', 'weak')).toEqual({
+      expect(await setAccountPassword(installDir, 'a@example.com', 'weak', DB_ID)).toEqual({
         ok: false,
         reason: 'error',
         message: 'Password validation failed: Password must contain uppercase, lowercase, and numbers',
@@ -484,14 +631,14 @@ describe('accounts', () => {
 
     it('leaves the message intact when a short password occurs inside it', async () => {
       cli.usermod = { error: {}, stdout: '\u274c Password validation failed: Password must contain uppercase\n' };
-      expect(await setAccountPassword(installDir, 'a@example.com', 'a')).toMatchObject({
+      expect(await setAccountPassword(installDir, 'a@example.com', 'a', DB_ID)).toMatchObject({
         message: 'Password validation failed: Password must contain uppercase',
       });
     });
 
     it('reports a timeout when the process was killed', async () => {
       cli.usermod = { error: { killed: true, signal: 'SIGTERM' }, stderr: 'noise' };
-      expect(await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1')).toMatchObject({
+      expect(await setAccountPassword(installDir, 'a@example.com', 'Passw0rd1', DB_ID)).toMatchObject({
         message: 'Invoke did not respond in time.',
       });
     });
@@ -502,7 +649,7 @@ describe('accounts', () => {
       const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) =>
         vi.spyOn(console, m).mockImplementation(() => {})
       );
-      const result = await setAccountPassword(installDir, 'a@example.com', password);
+      const result = await setAccountPassword(installDir, 'a@example.com', password, DB_ID);
       const logged = spies.flatMap((s) => s.mock.calls);
       expect(logged.length).toBeGreaterThan(0);
       expect(JSON.stringify(logged)).not.toContain(password);

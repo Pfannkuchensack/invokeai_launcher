@@ -90,12 +90,15 @@ export const AccountPasswordModal = memo(({ isOpen, onClose, installDir }: Props
 
   const submit = useCallback(async () => {
     const session = state.session;
+    if (load.type !== 'loaded') {
+      return;
+    }
     dispatch({ type: 'save-start', session });
     const result = await emitter
-      .invoke('accounts:set-password', installDir, email.trim(), password)
+      .invoke('accounts:set-password', installDir, email.trim(), password, load.installation.databaseId)
       .catch(() => GENERIC_ERROR_RESULT);
     dispatch({ type: 'save-done', session, result });
-  }, [installDir, email, password, state.session]);
+  }, [installDir, email, password, state.session, load]);
 
   const onSubmit = useCallback(
     (e: FormEvent) => {

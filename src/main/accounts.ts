@@ -2,7 +2,7 @@ import { execFile } from 'child_process';
 import fs from 'fs/promises';
 import path from 'path';
 
-import { withResultAsync } from '@/lib/result';
+import { withResult, withResultAsync } from '@/lib/result';
 import { getInvokeEnvAsync } from '@/main/invoke-env';
 import { getVenvScriptPath, pathExists } from '@/main/util';
 import type { AccountsListing, AccountsResult, InvokeAccount, InvokeInstallation } from '@/shared/types';
@@ -17,12 +17,18 @@ type CliFailure = Error & {
 };
 
 const TIMEOUT_MESSAGE = 'Invoke did not respond in time.';
+const TARGET_CHANGED_MESSAGE =
+  "The installation's database changed since the accounts were loaded. Close and reopen this dialog to load them again.";
 const CLI_ERROR_MESSAGE = "Invoke's account tools reported an error.";
 
 const NOT_SUPPORTED_MESSAGE =
   'This Invoke version cannot reset passwords from the launcher. Update Invoke to use this.';
 /** Option of `invoke-usermod` that reads the password from stdin. Its presence marks an Invoke version we can drive. */
 const PASSWORD_STDIN_FLAG = '--password-stdin';
+/** Option of the user CLIs that makes them stop when the configured database is not the one the dialog showed. */
+const EXPECT_DATABASE_ID_FLAG = '--expect-database-id';
+/** Exit status of the user CLIs when `--expect-database-id` does not match. The text is not parsed. */
+const DATABASE_CHANGED_EXIT_CODE = 3;
 const CLI_TIMEOUT_MS = 30_000;
 /** Internal account that is not a real user; it must never be offered for a password reset. */
 const SYSTEM_ACCOUNT_ID = 'system';
@@ -75,7 +81,7 @@ const hasScript = (installDir: string, script: string) => pathExists(getVenvScri
 
 /**
  * Checks that this install's Invoke can be driven by the launcher: `invoke-userlist` exists and `invoke-usermod` can
- * read the password from stdin. Older versions (e.g. 6.14.x) lack it, and their account tools also ignore `db_dir` in
+ * read the password from stdin and check the database id. Older versions (e.g. 6.14.x) lack it, and their account tools also ignore `db_dir` in
  * `invokeai.yaml`, so they could edit a stale default database.
  * Returns `null` when supported. A `--help` that fails to run is an error, not "unsupported": updating would not help.
  */
@@ -92,7 +98,36 @@ const checkSupported = async (
     console.error(`[accounts] invoke-usermod --help failed (${describeFailure(failure)})`);
     return fail(failure.killed ? TIMEOUT_MESSAGE : "Could not run Invoke's account tools.");
   }
-  return `${help.value.stdout}\n${help.value.stderr}`.includes(PASSWORD_STDIN_FLAG) ? null : notSupported();
+  const helpText = `${help.value.stdout}\n${help.value.stderr}`;
+  return helpText.includes(PASSWORD_STDIN_FLAG) && helpText.includes(EXPECT_DATABASE_ID_FLAG) ? null : notSupported();
+};
+
+const targetChanged = (): AccountsResult<never> => ({
+  ok: false,
+  reason: 'target-changed',
+  message: TARGET_CHANGED_MESSAGE,
+});
+
+/**
+ * Runs account CLI work for one installation exclusively: the tools migrate an old `invokeai.yaml` and its backup, so
+ * overlapping runs (e.g. a dialog closed and reopened while it still loads) would corrupt them. A failing operation
+ * does not block the next one.
+ */
+const queues = new Map<string, Promise<unknown>>();
+const exclusive = <T>(installDir: string, operation: () => Promise<T>): Promise<T> => {
+  const key = process.platform === 'win32' ? path.resolve(installDir).toLowerCase() : path.resolve(installDir);
+  const run = (queues.get(key) ?? Promise.resolve()).then(operation);
+  const settled = run.then(
+    () => {},
+    () => {}
+  );
+  queues.set(key, settled);
+  void settled.then(() => {
+    if (queues.get(key) === settled) {
+      queues.delete(key);
+    }
+  });
+  return run;
 };
 
 const lastLine = (text: string | undefined) => text?.trim().split(/\r?\n/).pop()?.trim() || undefined;
@@ -177,8 +212,15 @@ const parseInstallation = async (stdout: string, installDir: string): Promise<In
   if (!parsed || typeof parsed !== 'object') {
     throw new Error('Unexpected installation format.');
   }
-  const { root, database, database_set_by: databaseSetBy } = parsed as Record<string, unknown>;
-  if (typeof root !== 'string' || !root || typeof database !== 'string' || !database) {
+  const { root, database, database_id: databaseId, database_set_by: databaseSetBy } = parsed as Record<string, unknown>;
+  if (
+    typeof root !== 'string' ||
+    !root ||
+    typeof database !== 'string' ||
+    !database ||
+    typeof databaseId !== 'string' ||
+    !databaseId
+  ) {
     throw new Error('Unexpected installation format.');
   }
   if (databaseSetBy !== null && typeof databaseSetBy !== 'string') {
@@ -187,6 +229,7 @@ const parseInstallation = async (stdout: string, installDir: string): Promise<In
   return {
     root,
     database,
+    databaseId,
     databaseSetBy,
     isInstallDir: (await comparable(root)) === (await comparable(installDir)),
   };
@@ -196,7 +239,10 @@ const parseInstallation = async (stdout: string, installDir: string): Promise<In
  * List the accounts of the given installation, without the internal system account, together with the root and database
  * the CLIs actually act on (the environment can redirect both away from `installDir`).
  */
-export const listAccounts = async (installDir: string): Promise<AccountsResult<AccountsListing>> => {
+export const listAccounts = (installDir: string): Promise<AccountsResult<AccountsListing>> =>
+  exclusive(installDir, () => listAccountsNow(installDir));
+
+const listAccountsNow = async (installDir: string): Promise<AccountsResult<AccountsListing>> => {
   const env = await getInvokeEnvAsync(installDir);
   const unsupported = await checkSupported(installDir, env);
   if (unsupported) {
@@ -210,15 +256,26 @@ export const listAccounts = async (installDir: string): Promise<AccountsResult<A
     console.error(`[accounts] invoke-userlist --installation failed (${describeFailure(failure)})`);
     return fail(getUserlistErrorMessage(failure));
   }
-  const list = await withResultAsync(() => runCli(installDir, env, 'invoke-userlist', ['--json']));
+  const installation = await withResultAsync(() => parseInstallation(info.value.stdout, installDir));
+  if (installation.isErr()) {
+    console.error('[accounts] invoke-userlist returned unparseable output');
+    return fail('Could not read the account list from Invoke.');
+  }
+  // Bound to the database the installation call reported, so the accounts shown come from the target that is displayed.
+  const list = await withResultAsync(() =>
+    runCli(installDir, env, 'invoke-userlist', [
+      '--json',
+      `${EXPECT_DATABASE_ID_FLAG}=${installation.value.databaseId}`,
+    ])
+  );
   if (list.isErr()) {
     const failure = list.error as CliFailure;
     console.error(`[accounts] invoke-userlist failed (${describeFailure(failure)})`);
-    return fail(getUserlistErrorMessage(failure));
+    return failure.code === DATABASE_CHANGED_EXIT_CODE ? targetChanged() : fail(getUserlistErrorMessage(failure));
   }
-  const parsed = await withResultAsync(async () => ({
+  const parsed = withResult(() => ({
     accounts: parseAccounts(list.value.stdout),
-    installation: await parseInstallation(info.value.stdout, installDir),
+    installation: installation.value,
   }));
   if (parsed.isErr()) {
     console.error('[accounts] invoke-userlist returned unparseable output');
@@ -234,10 +291,19 @@ export const listAccounts = async (installDir: string): Promise<AccountsResult<A
  * The password goes to the child's stdin, never into argv (visible to other processes); the email is passed as
  * `--email=<email>` so a value starting with `-` is not read as an option. The password is never logged.
  */
-export const setAccountPassword = async (
+export const setAccountPassword = (
   installDir: string,
   email: string,
-  password: string
+  password: string,
+  databaseId: string
+): Promise<AccountsResult<null>> =>
+  exclusive(installDir, () => setAccountPasswordNow(installDir, email, password, databaseId));
+
+const setAccountPasswordNow = async (
+  installDir: string,
+  email: string,
+  password: string,
+  databaseId: string
 ): Promise<AccountsResult<null>> => {
   // Invoke reads one line from stdin and strips only a trailing CR/LF. A line feed would end the line early (a shorter
   // password than typed would be saved); a CR inside would be kept, but is refused alongside it.
@@ -259,10 +325,20 @@ export const setAccountPassword = async (
   }
   console.info(`[accounts] invoke-usermod --email=${email} ${PASSWORD_STDIN_FLAG}`);
   const result = await withResultAsync(() =>
-    runCli(installDir, env, 'invoke-usermod', [`--email=${email}`, PASSWORD_STDIN_FLAG], `${password}\n`)
+    runCli(
+      installDir,
+      env,
+      'invoke-usermod',
+      [`--email=${email}`, PASSWORD_STDIN_FLAG, `${EXPECT_DATABASE_ID_FLAG}=${databaseId}`],
+      `${password}\n`
+    )
   );
   if (result.isErr()) {
     const failure = result.error as CliFailure;
+    if (failure.code === DATABASE_CHANGED_EXIT_CODE) {
+      console.error('[accounts] invoke-usermod failed (database changed)');
+      return targetChanged();
+    }
     const marked = (failure.stdout ?? '').split(/\r?\n/).find((line) => line.trim().startsWith('❌'));
     const raw = failure.killed
       ? TIMEOUT_MESSAGE

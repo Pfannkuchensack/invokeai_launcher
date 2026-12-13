@@ -65,7 +65,10 @@ export const reducer = (state: State, action: Action): State => {
         const email = accounts.length === 1 ? accounts[0]!.email : state.email;
         return { ...state, load: { type: 'loaded', accounts, installation }, email };
       }
-      return { ...state, load: { type: result.reason, message: result.message } };
+      return {
+        ...state,
+        load: { type: result.reason === 'not-supported' ? 'not-supported' : 'error', message: result.message },
+      };
     }
     case 'save-start':
       return action.session === state.session ? { ...state, isSaving: true, feedback: null } : state;

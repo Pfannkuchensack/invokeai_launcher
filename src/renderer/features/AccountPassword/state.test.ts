@@ -17,6 +17,7 @@ const account = (email: string, extra: Partial<InvokeAccount> = {}): InvokeAccou
 const installation: InvokeInstallation = {
   root: '/opt/invoke',
   database: '/opt/invoke/databases/invokeai.db',
+  databaseId: 'a'.repeat(64),
   databaseSetBy: null,
   isInstallDir: true,
 };
@@ -53,6 +54,14 @@ describe('account password modal state', () => {
       { type: 'list-done', session: 1, result: { ok: true, value: { accounts: [], installation: other } } },
     ]);
     expect(state.load).toEqual({ type: 'loaded', accounts: [], installation: other });
+  });
+
+  it('shows a target-changed list result as an error with its message', () => {
+    const state = run([
+      { type: 'open', session: 1 },
+      { type: 'list-done', session: 1, result: { ok: false, reason: 'target-changed', message: 'reload' } },
+    ]);
+    expect(state.load).toEqual({ type: 'error', message: 'reload' });
   });
 
   it('maps a not-supported list result to its own state, keeping the message', () => {

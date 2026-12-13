@@ -162,7 +162,7 @@ main.ipc.handle('util:detect-gpu', () => detectGpu());
 //#region Accounts API
 
 main.ipc.handle('accounts:list', (_, installDir) => listAccounts(installDir));
-main.ipc.handle('accounts:set-password', (_, installDir, email, password) =>
-  setAccountPassword(installDir, email, password)
+main.ipc.handle('accounts:set-password', (_, installDir, email, password, databaseId) =>
+  setAccountPassword(installDir, email, password, databaseId)
 );
 //#endregion
